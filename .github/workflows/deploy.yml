@@ -11,6 +11,7 @@ on:
         required: false
         type: string
         default: ""
+
 permissions:
   contents: read
 
@@ -37,6 +38,7 @@ jobs:
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml build
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml up -d
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml exec -T app php artisan migrate --force
+            docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml exec -T app php artisan optimize:clear
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml exec -T app php artisan optimize
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml exec -T app php artisan queue:restart
             curl -fsS https://blog-dev.sulfurfun.ru/up > /dev/null
@@ -63,12 +65,14 @@ jobs:
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml build
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml up -d
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml exec -T app php artisan migrate --force
+            docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml exec -T app php artisan optimize:clear
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml exec -T app php artisan optimize
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml exec -T app php artisan queue:restart
             curl -fsS https://blog-staging.sulfurfun.ru/up > /dev/null
 
   # PROD: использует immutable-образы из GHCR (docker compose pull).
   # Код НЕ монтируется, .env генерируется из Secrets.
+  # Откат: Actions → Deploy → Run workflow → image_tag=sha-<previous-good>.
   deploy-prod:
     name: deploy-prod
     if: github.ref == 'refs/heads/production'
@@ -132,12 +136,14 @@ jobs:
             chmod 600 .env
             set -a; source .env; set +a
 
+            # Выбор тега образа: ручной (откат) или из коммита
             if [[ -n "${IMAGE_TAG:-}" ]]; then
-              # Ручное указание тега (например, rollback)
-              if [[ ! "$IMAGE_TAG" =~ ^sha-[0-9a-f]{7}$ ]]; then
+              # Ручное указание тега (rollback) — валидация формата
+              if [[ ! "$IMAGE_TAG" =~ ^sha-[0-9a-f]{7,}$ ]]; then
                 echo "ERROR: Invalid IMAGE_TAG: $IMAGE_TAG"
                 exit 1
               fi
+              echo "▶ Rollback mode, image tag: $IMAGE_TAG"
             else
               # Обычный deploy: определяем тег автоматически
               if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
@@ -147,42 +153,42 @@ jobs:
               fi
 
               IMAGE_TAG="sha-$(git rev-parse --short=7 "$IMAGE_SOURCE_SHA")"
+              echo "▶ Deploying image tag: $IMAGE_TAG"
             fi
 
             export IMAGE_TAG
-            echo "▶ Deploying image tag: $IMAGE_TAG"
 
-            # Проверяем наличие всех production-образов в GHCR
-            IMAGES=(
-              "ghcr.io/drfoxg/blog:${IMAGE_TAG}"
-              "ghcr.io/drfoxg/blog-nginx:${IMAGE_TAG}"
-              "ghcr.io/drfoxg/tgwsapiproxy:${IMAGE_TAG}"
+            # Pre-check: все GHCR-образы из compose с этим тегом существуют.
+            # Имена берём из самого compose-файла, а не хардкодом —
+            # сервисы с другими тегами (например tgwsapiproxy:latest) не ломают проверку.
+            mapfile -t IMAGES < <(
+              docker compose -f docker-compose.prod.yml --env-file .env.compose.prod \
+                config --images | sort -u | grep '^ghcr\.io/' || true
             )
+
+            if [ "${#IMAGES[@]}" -eq 0 ]; then
+              echo "ERROR: No ghcr.io images found in docker-compose.prod.yml"
+              exit 1
+            fi
 
             for image in "${IMAGES[@]}"; do
               echo "▶ Checking image: $image"
-
               if ! docker manifest inspect "$image" > /dev/null 2>&1; then
                 echo "ERROR: Image not found or inaccessible: $image"
                 exit 1
               fi
             done
+            echo "✓ All GHCR images are available"
 
-            echo "✓ All production images are available"
+            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml pull
+            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml up -d
 
-            docker compose -f docker-compose.prod.yml --env-file .env.compose.prod pull
-            docker compose -f docker-compose.prod.yml --env-file .env.compose.prod up -d
-
-            docker compose -f docker-compose.prod.yml --env-file .env.compose.prod exec -T app \
-              php artisan migrate --force --database=mysql_migrator
-            docker compose -f docker-compose.prod.yml --env-file .env.compose.prod exec -T app \
-              php artisan optimize:clear
-            docker compose -f docker-compose.prod.yml --env-file .env.compose.prod exec -T app \
-              php artisan optimize
+            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan migrate --force --database=mysql_migrator
+            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan optimize:clear
+            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan optimize
 
             for i in 1 2 3 4 5; do
-              docker compose -f docker-compose.prod.yml --env-file .env.compose.prod exec -T app \
-                php artisan queue:restart && break
+              docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan queue:restart && break
               echo "queue:restart retry $i..."; sleep 3
             done
 
@@ -191,13 +197,20 @@ jobs:
 
             # Record successful production deployment
             DEPLOY_LOG="$HOME/lessons-blog/production-deploys.log"
-
             DEPLOYED_AT=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-            DEPLOY_COMMIT=$(git rev-parse HEAD)
+
+            if [ -n "${IMAGE_SOURCE_SHA:-}" ]; then
+              DEPLOY_COMMIT="$IMAGE_SOURCE_SHA"
+            else
+              # Откат по тегу: ищем коммит по префиксу среди полных sha
+              SHORT_SHA="${IMAGE_TAG#sha-}"
+              DEPLOY_COMMIT=$(git rev-list --all | grep -m1 "^$SHORT_SHA" || true)
+              [ -n "$DEPLOY_COMMIT" ] || DEPLOY_COMMIT="$IMAGE_TAG"
+            fi
 
             printf '%s\t%s\t%s\n' \
               "$DEPLOYED_AT" \
               "$IMAGE_TAG" \
               "$DEPLOY_COMMIT" >> "$DEPLOY_LOG"
 
-            echo "✓ Deployment recorded: $IMAGE_TAG"
+            echo "✓ Deployment recorded: $IMAGE_TAG ($DEPLOY_COMMIT)"
