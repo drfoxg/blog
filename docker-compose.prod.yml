@@ -18,8 +18,17 @@ services:
       - /tmp:/tmp
     networks:
       - app-blog-network
-      - nginxproxyman
       - sqldev-backend
+    healthcheck:
+      test:
+        - CMD
+        - php
+        - -r
+        - 'exit(@fsockopen("127.0.0.1", 9000) ? 0 : 1);'
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     logging:
       driver: "json-file"
       options:
@@ -71,6 +80,10 @@ services:
     image: ghcr.io/drfoxg/blog-nginx:${IMAGE_TAG:-latest}
     restart: unless-stopped
     tty: true
+    depends_on:
+      app:
+        condition: service_healthy
+        restart: true
     networks:
       - app-blog-network
       - nginxproxyman
