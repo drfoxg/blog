@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\V1\FeedbackController as FeedbackV1;
 use App\Http\Controllers\Api\V1\PostController;
 use App\Http\Controllers\Api\V1\TagController;
 use App\Http\Controllers\Api\V2\FeedbackController as FeedbackV2;
+use App\Http\Controllers\Api\V2\PrivacyController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -22,6 +23,20 @@ Route::prefix('v1')->middleware(['antispam', 'deprecated', 'throttle:5,1'])->gro
 
 Route::prefix('v2')->middleware(['antispam', 'throttle:5,1'])->group(function () {
     Route::post('/feedback', [FeedbackV2::class, 'send']);
+});
+
+Route::post('/v2/contact-request', [FeedbackV2::class, 'sendContact'])
+    ->middleware(['throttle:5,1', 'antispam'])
+    ->name('feedback.contact')
+;
+
+Route::prefix('v2')->group(function () {
+    Route::get('/form-config', [PrivacyController::class, 'settings'])->middleware('throttle:60,1,fiontech-config')->name('fiontech.settings');
+    Route::post('/analytics-consent', [PrivacyController::class, 'analytics'])->middleware('throttle:15,1,fiontech-analytics')->name('fiontech.analytics');
+    Route::get('/subscription/confirm', [PrivacyController::class, 'confirmPage'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm-page');
+    Route::post('/subscription/confirm', [PrivacyController::class, 'confirm'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm');
+    Route::get('/subscription/unsubscribe', [PrivacyController::class, 'unsubscribePage'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.unsubscribe-page');
+    Route::post('/subscription/unsubscribe', [PrivacyController::class, 'unsubscribe'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.unsubscribe');
 });
 
 Route::prefix('v1')->group(function () {

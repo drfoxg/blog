@@ -15,6 +15,15 @@ abstract class AbstractTelegramService implements TelegramServiceInterface
 
     public function __construct()
     {
+        if (app()->environment('testing') && true === config('fiontech.test_mode')) {
+            $this->token = 'TEST_ONLY';
+            $this->chatId = 'TEST_RECIPIENT';
+            $this->apiUrl = 'http://127.0.0.1:18724/botTEST_ONLY';
+            $this->proxyUrl = '';
+
+            return;
+        }
+
         $this->token = config('services.telegram.bot_token');
         $this->chatId = config('services.telegram.chat_id');
         $this->apiUrl = "https://api.telegram.org/bot{$this->token}";
@@ -47,10 +56,35 @@ abstract class AbstractTelegramService implements TelegramServiceInterface
     {
         $options = ['force_ip_resolve' => 'v4'];
 
-        if ($proxy = config('services.telegram.proxy_url')) {
-            $options['proxy'] = $proxy;
+        if ($this->proxyUrl) {
+            $options['proxy'] = $this->proxyUrl;
         }
 
         return Http::withOptions($options)->timeout(10);
+    }
+
+    protected function formatContactRequest(array $data): string
+    {
+        $channel = match ($data['contact_method']) {
+            'call' => 'Позвонить',
+            'telegram' => 'Написать в Telegram',
+            'max' => 'Написать в MAX',
+        };
+        $contact = 'telegram' === $data['contact_method'] ? $data['telegram'] : $data['phone'];
+        $lines = [
+            '📩 <b>Новая заявка с сайта</b>',
+            '',
+            '<b>Имя:</b> '.e($data['username']),
+            '<b>Способ ответа:</b> '.$channel,
+            '<b>Контакт:</b> '.e($contact),
+        ];
+        if (!empty($data['email'])) {
+            $lines[] = '<b>Email:</b> '.e($data['email']);
+        }
+        $lines[] = '';
+        $lines[] = '<b>Сообщение:</b>';
+        $lines[] = e($data['message']);
+
+        return implode("\n", $lines);
     }
 }

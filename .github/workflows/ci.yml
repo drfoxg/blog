@@ -27,6 +27,7 @@ jobs:
         id: filter
         with:
           # 'every' критичен: 'code' = true, если ВСЕ изменённые файлы не docs
+          base: ${{ github.ref_name }}
           predicate-quantifier: "every"
           filters: |
             code:
@@ -48,7 +49,7 @@ jobs:
           echo "$PWD" >> "$GITHUB_PATH"
 
       - name: Lint workflows
-        run: actionlint .github/workflows/*.yml
+        run: make validate-ci
 
       - name: Prepare .env for make dry-run
         run: cp .env.example .env
@@ -115,7 +116,7 @@ jobs:
   build:
     name: build
     runs-on: ubuntu-latest
-    needs: [detect, test]
+    needs: [detect, test, lint-workflows]
     if: github.event_name == 'push' && needs.detect.outputs.code == 'true'
     strategy:
       fail-fast: false

@@ -33,11 +33,11 @@ class MeasureRequestTime
     {
         $data = [
             'method' => $request->method(),
-            'uri' => $request->getRequestUri(),
+            'uri' => $request->routeIs('fiontech.*', 'feedback.contact') ? $request->getPathInfo() : $request->getRequestUri(),
             'status' => $response->getStatusCode(),
             'duration' => round($duration, 2).'ms',
-            'ip' => $request->ip(),
-            'user_id' => $request->user()?->id,
+            'ip' => $request->routeIs('fiontech.*', 'feedback.contact') ? null : $request->ip(),
+            'user_id' => $request->routeIs('fiontech.*', 'feedback.contact') ? null : $request->user()?->id,
         ];
 
         // Медленные запросы — warning

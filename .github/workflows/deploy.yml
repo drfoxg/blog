@@ -12,28 +12,104 @@ on:
         type: string
         default: ""
 
+concurrency:
+  group: lessons-blog-deploy-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  verified:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    outputs:
+      deploy: ${{ steps.gate.outputs.deploy }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ROLLBACK_TAG: ${{ inputs.image_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch=$GITHUB_REF_NAME
+          [[ $GITHUB_REF == refs/heads/* && $branch =~ ^(main|staging|production)$ ]] || exit 1
+          if [[ $branch == production ]]; then
+            branch=staging
+          fi
+          sha=$GITHUB_SHA
+          if [[ -n $ROLLBACK_TAG ]]; then
+            [[ $GITHUB_REF_NAME == production && $ROLLBACK_TAG =~ ^sha-[0-9a-f]{7}$ ]] || exit 1
+            branch=main
+            sha=$(gh api "repos/$GH_REPO/commits/${ROLLBACK_TAG#sha-}" --jq .sha)
+          fi
+          # Every promotion is a fast-forward of the exact tested revision.
+          for _ in {1..180}; do
+            run=$(gh run list --workflow ci.yml --event push --branch "$branch" --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            if [[ -n $run ]]; then break; fi
+            sleep 10
+          done
+          [[ -n $run ]] || { echo 'No matching CI run'; exit 1; }
+          echo "Checking CI run $run for $sha on $branch"
+          gh run watch "$run" --interval 10 --exit-status
+          jobs=$(gh run view "$run" --json jobs --jq '.jobs')
+          jq -e 'any(.[]; .name == "ci-gate" and .conclusion == "success")' <<< "$jobs" >/dev/null
+          if jq -e 'any(.[]; .name == "test" and .conclusion == "skipped")' <<< "$jobs" >/dev/null; then
+            [[ -z $ROLLBACK_TAG ]] || exit 1
+            echo 'Documentation only, deployment skipped'
+            echo 'deploy=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -e 'any(.[]; .name == "test" and .conclusion == "success") and
+            ([.[] | select(.name | startswith("build ("))] | length == 3 and all(.conclusion == "success"))' <<< "$jobs" >/dev/null
+          if [[ $GITHUB_REF_NAME == production && -z $ROLLBACK_TAG ]]; then
+            staged=$(gh run list --workflow deploy.yml --branch staging --event push --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            [[ -n $staged ]] || exit 1
+            gh run watch "$staged" --interval 10 --exit-status
+            gh run view "$staged" --json jobs --jq '.jobs' | jq -e 'any(.[]; .name == "deploy-staging" and .conclusion == "success")' >/dev/null
+          fi
+          echo 'deploy=true' >> "$GITHUB_OUTPUT"
+
   deploy-dev:
     name: deploy-dev
-    if: github.ref == 'refs/heads/main'
+    needs: verified
+    if: needs.verified.outputs.deploy == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: dev
     steps:
       # DEV: собирается локально на сервере (docker compose build), код монтируется
       # через bind mount. GHCR-образы для dev НЕ используются.
       - name: Deploy to dev
+        env: &smtp_secrets
+          MAIL_MAILER: ${{ secrets.MAIL_MAILER }}
+          MAIL_HOST: ${{ secrets.MAIL_HOST }}
+          MAIL_PORT: ${{ secrets.MAIL_PORT }}
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_ENCRYPTION: ${{ secrets.MAIL_ENCRYPTION }}
+          MAIL_FROM_ADDRESS: ${{ secrets.MAIL_FROM_ADDRESS }}
+          MAIL_FROM_NAME: ${{ secrets.MAIL_FROM_NAME }}
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
+          envs: GITHUB_SHA,MAIL_MAILER,MAIL_HOST,MAIL_PORT,MAIL_USERNAME,MAIL_PASSWORD,MAIL_ENCRYPTION,MAIL_FROM_ADDRESS,MAIL_FROM_NAME
+          debug: false
           script: |
             set -euo pipefail
             cd ~/lessons-blog/dev
-            git pull --ff-only
+            git fetch origin refs/heads/main
+            [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]] || { echo 'Deployment branch changed'; exit 1; }
+            git merge --ff-only "$GITHUB_SHA"
+            [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || exit 1
+            bash bin/configure-env.sh dev
+            unset MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD MAIL_ENCRYPTION MAIL_FROM_ADDRESS MAIL_FROM_NAME
+            docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml config -q
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml down
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml build
             docker compose --env-file .env.compose.dev --env-file .env -f docker-compose.yml up -d
@@ -47,20 +123,30 @@ jobs:
   # через bind mount. GHCR-образы для staging НЕ используются.
   deploy-staging:
     name: deploy-staging
-    if: github.ref == 'refs/heads/staging'
+    needs: verified
+    if: needs.verified.outputs.deploy == 'true' && github.ref == 'refs/heads/staging'
     runs-on: ubuntu-latest
     environment: staging
     steps:
       - name: Deploy to staging
+        env: *smtp_secrets
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
+          envs: GITHUB_SHA,MAIL_MAILER,MAIL_HOST,MAIL_PORT,MAIL_USERNAME,MAIL_PASSWORD,MAIL_ENCRYPTION,MAIL_FROM_ADDRESS,MAIL_FROM_NAME
+          debug: false
           script: |
             set -euo pipefail
             cd ~/lessons-blog/staging
-            git pull --ff-only
+            git fetch origin refs/heads/staging
+            [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]] || { echo 'Deployment branch changed'; exit 1; }
+            git merge --ff-only "$GITHUB_SHA"
+            [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || exit 1
+            bash bin/configure-env.sh staging
+            unset MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD MAIL_ENCRYPTION MAIL_FROM_ADDRESS MAIL_FROM_NAME
+            docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml config -q
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml down
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml build
             docker compose --env-file .env.compose.staging --env-file .env -f docker-compose.staging.yml up -d
@@ -75,94 +161,66 @@ jobs:
   # Откат: Actions → Deploy → Run workflow → image_tag=sha-<previous-good>.
   deploy-prod:
     name: deploy-prod
-    if: github.ref == 'refs/heads/production'
+    needs: verified
+    if: needs.verified.outputs.deploy == 'true' && github.ref == 'refs/heads/production'
     runs-on: ubuntu-latest
     environment: production
     env:
       IMAGE_TAG: ${{ inputs.image_tag }}
+      APP_KEY: ${{ secrets.APP_KEY }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      DB_MIGRATOR_PASSWORD: ${{ secrets.DB_MIGRATOR_PASSWORD }}
+      REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      TGWS_WORKER_HOST: ${{ secrets.TGWS_WORKER_HOST }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
     steps:
       - name: Deploy to prod
+        env: *smtp_secrets
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_KEY }}
-          envs: IMAGE_TAG
+          envs: GITHUB_SHA,IMAGE_TAG,APP_KEY,DB_PASSWORD,DB_MIGRATOR_PASSWORD,REDIS_PASSWORD,TELEGRAM_BOT_TOKEN,TELEGRAM_CHAT_ID,TGWS_WORKER_HOST,GHCR_TOKEN,MAIL_MAILER,MAIL_HOST,MAIL_PORT,MAIL_USERNAME,MAIL_PASSWORD,MAIL_ENCRYPTION,MAIL_FROM_ADDRESS,MAIL_FROM_NAME
+          debug: false
           script: |
             set -euo pipefail
             cd ~/lessons-blog/prod
-            git pull --ff-only
+            git fetch origin refs/heads/production
+            [[ $(git rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]] || { echo 'Deployment branch changed'; exit 1; }
+            git merge --ff-only "$GITHUB_SHA"
+            [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]] || exit 1
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u drfoxg --password-stdin
+            bash bin/configure-env.sh production
+            unset MAIL_MAILER MAIL_HOST MAIL_PORT MAIL_USERNAME MAIL_PASSWORD MAIL_ENCRYPTION MAIL_FROM_ADDRESS MAIL_FROM_NAME
+            unset GHCR_TOKEN APP_KEY DB_PASSWORD DB_MIGRATOR_PASSWORD REDIS_PASSWORD TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TGWS_WORKER_HOST
 
-            echo "${{ secrets.GHCR_TOKEN }}" | docker login ghcr.io -u drfoxg --password-stdin
-
-            cat > .env <<EOF
-            APP_NAME=Laravel
-            APP_ENV=production
-            APP_KEY=${{ secrets.APP_KEY }}
-            APP_DEBUG=false
-            APP_URL=https://blog.sulfurfun.ru
-
-            LOG_CHANNEL=stderr
-            LOG_LEVEL=warning
-
-            DB_CONNECTION=mysql
-            DB_HOST=mysql-dev
-            DB_PORT=3306
-            DB_DATABASE=blog_prod
-            DB_USERNAME=blog_prod_user
-            DB_PASSWORD=${{ secrets.DB_PASSWORD }}
-
-            DB_MIGRATOR_USERNAME=blog_prod_migrator
-            DB_MIGRATOR_PASSWORD=${{ secrets.DB_MIGRATOR_PASSWORD }}
-
-            CACHE_STORE=redis
-            QUEUE_CONNECTION=redis
-            SESSION_DRIVER=database
-
-            REDIS_HOST=redis
-            REDIS_PORT=6973
-            REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}
-
-            TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
-            TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
-            TELEGRAM_PROXY_URL=http://tgwsapiproxy:8080
-
-            TGWS_WORKER_HOST=${{ secrets.TGWS_WORKER_HOST }}
-            TGWS_LISTEN_HOST=0.0.0.0
-            TGWS_LISTEN_PORT=1080
-            TGWS_HTTP_PORT=8080
-            EOF
-
-            chmod 600 .env
-            set -a; source .env; set +a
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml config -q
 
             # Выбор тега образа: ручной (откат) или из коммита
             if [[ -n "${IMAGE_TAG:-}" ]]; then
               # Ручное указание тега (rollback) — валидация формата
-              if [[ ! "$IMAGE_TAG" =~ ^sha-[0-9a-f]{7,}$ ]]; then
+              if [[ ! "$IMAGE_TAG" =~ ^sha-[0-9a-f]{7}$ ]]; then
                 echo "ERROR: Invalid IMAGE_TAG: $IMAGE_TAG"
                 exit 1
               fi
               echo "▶ Rollback mode, image tag: $IMAGE_TAG"
             else
-              # Обычный deploy: определяем тег автоматически
-              if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-                IMAGE_SOURCE_SHA=$(git rev-parse HEAD^2)
-              else
-                IMAGE_SOURCE_SHA=$(git rev-parse HEAD)
-              fi
-
-              IMAGE_TAG="sha-$(git rev-parse --short=7 "$IMAGE_SOURCE_SHA")"
+              IMAGE_SOURCE_SHA=$GITHUB_SHA
+              IMAGE_TAG="sha-${GITHUB_SHA:0:7}"
               echo "▶ Deploying image tag: $IMAGE_TAG"
             fi
 
             export IMAGE_TAG
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml config -q
 
             # Pre-check: все GHCR-образы из compose с этим тегом существуют.
             # Имена берём из самого compose-файла, а не хардкодом —
             # сервисы с другими тегами (например tgwsapiproxy:latest) не ломают проверку.
             mapfile -t IMAGES < <(
-              docker compose -f docker-compose.prod.yml --env-file .env.compose.prod \
+              docker compose -f docker-compose.prod.yml --env-file .env.compose.prod --env-file .env \
                 config --images | sort -u | grep '^ghcr\.io/' || true
             )
 
@@ -180,15 +238,16 @@ jobs:
             done
             echo "✓ All GHCR images are available"
 
-            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml pull
-            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml up -d
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml pull
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml up -d
 
-            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan migrate --force --database=mysql_migrator
-            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan optimize:clear
-            docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan optimize
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan migrate --force --database=mysql_migrator
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan optimize:clear
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan optimize
 
             for i in 1 2 3 4 5; do
-              docker compose --env-file .env.compose.prod -f docker-compose.prod.yml exec -T app php artisan queue:restart && break
+              docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan queue:restart && break
+              if [ "$i" = 5 ]; then exit 1; fi
               echo "queue:restart retry $i..."; sleep 3
             done
 

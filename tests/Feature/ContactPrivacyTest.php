@@ -1,0 +1,392 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Jobs\DeliverFiontechNotification;
+use App\Jobs\SendTelegramMessage;
+use App\Services\Fiontech\ConsentDocuments;
+use App\Services\Fiontech\Subscriptions;
+use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\TestCase;
+
+/**
+ * @internal
+ *
+ * @coversNothing
+ */
+class ContactPrivacyTest extends TestCase
+{
+    private string $documentDirectory;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->documentDirectory = storage_path('framework/testing/fiontech-'.Str::uuid());
+        mkdir($this->documentDirectory, 0o700, true);
+        foreach (['contact', 'mail-data', 'advertising', 'analytics'] as $purpose) {
+            file_put_contents($this->documentDirectory.'/'.$purpose.'-consent.html', '<!doctype html><html><body><main><h1>Synthetic consent</h1></main></body></html>');
+        }
+        config([
+            'app.key' => 'base64:'.base64_encode(random_bytes(32)),
+            'fiontech.documents_path' => $this->documentDirectory,
+            'fiontech.test_mode' => true,
+            'fiontech.contact_enabled' => true,
+            'fiontech.subscription_enabled' => true,
+            'fiontech.analytics_enabled' => true,
+            'fiontech.mail_enabled' => true,
+            'fiontech.telegram_enabled' => true,
+            'fiontech.mail_to' => 'owner@example.test',
+            'fiontech.mail_from' => 'sender@example.test',
+            'app.url' => 'http://127.0.0.1:18725',
+            'app.frontend_url' => 'https://fiontech.ru',
+            'services.telegram.bot_token' => 'TEST_ONLY',
+            'services.telegram.chat_id' => 'TEST_RECIPIENT',
+            'services.telegram.proxy_url' => '',
+            'api_version.version' => 'v2',
+        ]);
+        config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:', 'cache.default' => 'array', 'queue.default' => 'sync', 'mail.default' => 'array']);
+        (require database_path('migrations/2026_12_20_000000_create_fiontech_contact_tables.php'))->up();
+        Http::preventStrayRequests();
+        Queue::fake();
+    }
+
+    protected function tearDown(): void
+    {
+        foreach (['contact', 'mail-data', 'advertising', 'analytics'] as $purpose) {
+            unlink($this->documentDirectory.'/'.$purpose.'-consent.html');
+        }
+        rmdir($this->documentDirectory);
+        parent::tearDown();
+    }
+
+    public function testConsentIsRequiredAndIdempotencyIsEnforced(): void
+    {
+        $this->postJson('/api/v2/contact-request', $this->payload(['contact_consent' => false]))->assertStatus(422);
+        $this->postJson('/api/v2/contact-request', $this->payload(['contact_consent_version' => 'old']))->assertStatus(422);
+        $this->postJson('/api/v2/contact-request', $this->payload(['mail_data_consent' => 'false']))->assertStatus(422);
+        $data = $this->payload();
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+        self::assertSame(2, DB::table('fiontech_deliveries')->count());
+        self::assertSame(0, DB::table('fiontech_subscriptions')->count());
+        self::assertStringNotContainsString('SYNTHETIC_MARKER', DB::table('fiontech_contacts')->value('payload'));
+        self::assertSame('SYNTHETIC_MARKER', json_decode(Crypt::decryptString(DB::table('fiontech_contacts')->value('payload')), true)['username']);
+        foreach (Queue::pushed(DeliverFiontechNotification::class) as $job) {
+            self::assertStringNotContainsString('SYNTHETIC_MARKER', serialize($job));
+        }
+    }
+
+    public function testSubscriptionIsIndependentExplicitAndRevocable(): void
+    {
+        $payload = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        $this->postJson('/api/v2/contact-request', array_replace($payload, ['email' => '']))->assertStatus(422);
+        $this->postJson('/api/v2/contact-request', array_replace($payload, ['mail_data_consent_version' => 'old']))->assertStatus(422);
+        $this->postJson('/api/v2/contact-request', $payload)->assertStatus(202);
+        $row = DB::table('fiontech_subscriptions')->first();
+        self::assertSame('pending', $row->status);
+        $token = Crypt::decryptString($row->confirm_secret);
+        $this->get('/api/v2/subscription/confirm')->assertOk()->assertHeader('Referrer-Policy', 'no-referrer')->assertHeader('Cache-Control', 'no-store, private');
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
+        $response = $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertOk();
+        self::assertSame('active', DB::table('fiontech_subscriptions')->value('status'));
+        $unsubscribe = $response->json('unsubscribe');
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
+        $this->get('/api/v2/subscription/unsubscribe')->assertOk();
+        self::assertSame('active', DB::table('fiontech_subscriptions')->value('status'));
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $unsubscribe])->assertOk();
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $unsubscribe])->assertOk();
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+        $this->travel(6)->minutes();
+        $this->postJson('/api/v2/contact-request', array_replace($payload, ['request_key' => (string) Str::uuid()]))->assertStatus(202);
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertTrue(app(Subscriptions::class)->unsubscribe('synthetic@example.test', true));
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertSame(5, DB::table('fiontech_subscription_events')->count());
+    }
+
+    public function testSubscriptionDisabledAndExpired(): void
+    {
+        $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        config(['fiontech.subscription_enabled' => false]);
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(422);
+        self::assertSame(0, DB::table('fiontech_subscriptions')->count());
+        config(['fiontech.subscription_enabled' => true]);
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $this->travel(25)->hours();
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
+        $this->artisan('fiontech:expire-pending')->assertExitCode(0);
+        self::assertSame(0, DB::table('fiontech_subscriptions')->count());
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+    }
+
+    public function testAnalyticsReceiptIsVersionedSeparateAndRevocable(): void
+    {
+        $version = ConsentDocuments::version('analytics');
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'accept', 'version' => 'old'])->assertStatus(422);
+        $receipt = $this->postJson('/api/v2/analytics-consent', ['action' => 'accept', 'version' => $version])->assertStatus(201)->json('receipt');
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'verify', 'version' => $version, 'receipt' => $receipt])->assertJson(['accepted' => true]);
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'revoke', 'version' => $version, 'receipt' => str_repeat('a', 64)])->assertOk();
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'verify', 'version' => $version, 'receipt' => $receipt])->assertJson(['accepted' => true]);
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'revoke', 'version' => $version, 'receipt' => $receipt])->assertOk();
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'verify', 'version' => $version, 'receipt' => $receipt])->assertJson(['accepted' => false]);
+        self::assertSame(0, DB::table('fiontech_contacts')->count());
+    }
+
+    public function testDeliveryIsSeparateAndTelegramContainsOnlyConstant(): void
+    {
+        Http::fake(['http://127.0.0.1:18724/*' => Http::response(['ok' => true], 200)]);
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(202);
+        foreach (DB::table('fiontech_deliveries')->pluck('id') as $id) {
+            (new DeliverFiontechNotification($id))->handle();
+        }
+        self::assertSame(2, DB::table('fiontech_deliveries')->where('status', 'sent')->count());
+        Http::assertSent(fn ($r) => 'Новая заявка на сайте Fiontech' === $r['text']);
+        Http::assertSentCount(1);
+        $messages = Mail::mailer()->getSymfonyTransport()->messages();
+        self::assertCount(1, $messages);
+        $mail = $messages->first()->getOriginalMessage();
+        self::assertSame('owner@example.test', $mail->getTo()[0]->getAddress());
+        self::assertStringContainsString('SYNTHETIC_MARKER', $mail->getTextBody());
+        foreach (DB::table('fiontech_deliveries')->pluck('id') as $id) {
+            (new DeliverFiontechNotification($id))->handle();
+        }
+        Http::assertSentCount(1);
+        self::assertCount(1, $messages);
+    }
+
+    public function testDatabaseCommitSurvivesQueueFailureAndLegacyRemains(): void
+    {
+        Bus::shouldReceive('dispatch')->andThrow(new \RuntimeException('synthetic failure'));
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(202);
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+        self::assertSame(2, DB::table('fiontech_deliveries')->where('status', 'pending')->count());
+    }
+
+    public function testOldV1V2StillUseOldContract(): void
+    {
+        $data = ['username' => 'synthetic', 'email' => 'synthetic@example.test', 'message' => 'test'];
+        $this->postJson('/api/v1/feedback', $data)->assertOk();
+        $this->postJson('/api/v2/feedback', $data)->assertStatus(422);
+        $this->postJson('/api/v2/feedback', $data + ['phone' => '+79000000000'])->assertOk();
+        Queue::assertPushed(SendTelegramMessage::class, 2);
+    }
+
+    public function testChannelsAndMissingConsent(): void
+    {
+        foreach (['call', 'telegram', 'max'] as $i => $method) {
+            $data = $this->payload(['contact_method' => $method, 'phone' => '+7 (900) 000-00-00', 'email' => null]);
+            unset($data['contact_consent']);
+            $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.'.($i + 1)])->postJson('/api/v2/contact-request', $data)->assertStatus(422);
+            $data['contact_consent'] = true;
+            $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        }
+        self::assertSame(3, DB::table('fiontech_contacts')->count());
+        foreach (DB::table('fiontech_contacts')->pluck('payload') as $record) {
+            $data = json_decode(Crypt::decryptString($record), true);
+            self::assertArrayNotHasKey('telegram' === $data['contact_method'] ? 'phone' : 'telegram', $data);
+        }
+    }
+
+    public function testQueueWorkerFailuresDoNotResendSuccessfulChannel(): void
+    {
+        Http::fake(['http://127.0.0.1:18724/*' => Http::sequence()->push(['ok' => false], 200)->push(['ok' => true], 200)]);
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(202);
+        $mail = DB::table('fiontech_deliveries')->where('kind', 'mail')->value('id');
+        $telegram = DB::table('fiontech_deliveries')->where('kind', 'telegram')->value('id');
+        (new DeliverFiontechNotification($mail))->handle();
+        (new DeliverFiontechNotification($telegram))->handle();
+        self::assertSame('pending', DB::table('fiontech_deliveries')->find($telegram)->status);
+        self::assertSame('sent', DB::table('fiontech_deliveries')->find($mail)->status);
+        DB::table('fiontech_deliveries')->where('id', $telegram)->update(['available_at' => now()->subSecond()]);
+        (new DeliverFiontechNotification($mail))->handle();
+        (new DeliverFiontechNotification($telegram))->handle();
+        self::assertSame('sent', DB::table('fiontech_deliveries')->find($telegram)->status);
+        self::assertCount(1, Mail::mailer()->getSymfonyTransport()->messages());
+        Http::assertSentCount(2);
+    }
+
+    public function testDisabledMailAndDatabaseFailure(): void
+    {
+        config(['mail.default' => 'log']);
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(202);
+        $id = DB::table('fiontech_deliveries')->where('kind', 'mail')->value('id');
+        (new DeliverFiontechNotification($id))->handle();
+        self::assertSame('pending', DB::table('fiontech_deliveries')->find($id)->status);
+        config(['mail.default' => 'array']);
+        DB::table('fiontech_deliveries')->where('id', $id)->update(['available_at' => now()->subSecond()]);
+        (new DeliverFiontechNotification($id))->handle();
+        self::assertSame('sent', DB::table('fiontech_deliveries')->find($id)->status);
+        Schema::drop('fiontech_contacts');
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(503);
+    }
+
+    public function testBothTransportsSendNeutralAndConfirmationOnlyToSubscriber(): void
+    {
+        Http::fake(['http://127.0.0.1:18724/*' => Http::response(['ok' => true], 200)]);
+        $payload = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data'), 'subscription_status' => 'active', 'advertising_consent' => true]);
+        $this->postJson('/api/v2/contact-request', $payload)->assertStatus(202);
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
+        config(['api_version.version' => 'v1']);
+        foreach (DB::table('fiontech_deliveries')->pluck('id') as $id) {
+            (new DeliverFiontechNotification($id))->handle();
+        }
+        Http::assertSent(fn ($r) => 'Новая заявка на сайте Fiontech' === $r['text']);
+        $mail = Mail::mailer()->getSymfonyTransport()->messages()->map(fn ($m) => $m->getOriginalMessage());
+        self::assertCount(2, $mail);
+        $confirmation = $mail->first(fn ($m) => 'Подтвердите подписку на письма Fiontech' === $m->getSubject());
+        self::assertSame('synthetic@example.test', $confirmation->getTo()[0]->getAddress());
+        self::assertStringNotContainsString('SYNTHETIC_MARKER', $confirmation->getTextBody());
+        self::assertStringContainsString('http://127.0.0.1:18725/api/v2/subscription/confirm#', $confirmation->getTextBody());
+        config(['api_version.version' => 'v2']);
+        $this->postJson('/api/v2/contact-request', $this->payload(['email' => null]))->assertStatus(202);
+        foreach (DB::table('fiontech_deliveries')->where('status', 'pending')->pluck('id') as $id) {
+            (new DeliverFiontechNotification($id))->handle();
+        }
+        Http::assertSentCount(2);
+    }
+
+    public function testActiveSubscriptionIsUntouchedWithoutOptInAndNewVersionRequiresConfirmation(): void
+    {
+        $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertOk();
+        $before = (array) DB::table('fiontech_subscriptions')->first();
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(202);
+        self::assertSame($before, (array) DB::table('fiontech_subscriptions')->first());
+        config(['fiontech.versions.mail-data' => 'next-version']);
+        $this->postJson('/api/v2/contact-request', array_replace($data, ['request_key' => (string) Str::uuid(), 'mail_data_consent_version' => 'next-version']))->assertStatus(202);
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
+    }
+
+    public function testAnalyticsExpiryAndProductionGate(): void
+    {
+        $version = ConsentDocuments::version('analytics');
+        $receipt = $this->postJson('/api/v2/analytics-consent', ['action' => 'accept', 'version' => $version])->assertStatus(201)->json('receipt');
+        $this->travel(181)->days();
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'verify', 'version' => $version, 'receipt' => $receipt])->assertJson(['accepted' => false]);
+        config(['fiontech.test_mode' => false]);
+        $this->postJson('/api/v2/analytics-consent', ['action' => 'accept', 'version' => $version])->assertStatus(403);
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(503);
+        self::assertSame(0, DB::table('fiontech_contacts')->count());
+    }
+
+    #[DataProvider('subscriptionOrigins')]
+    public function testSubscriptionOriginsAreIndependent(string $backend, string $frontend): void
+    {
+        config(['app.url' => $backend, 'app.frontend_url' => $frontend]);
+        $document = <<<'HTML'
+            <!doctype html><html><body><main>
+            <a href="/">Home</a><a href="/privacy/">Policy</a>
+            <a href='/privacy/?a=1&amp;b=2#cookies'>Cookies</a>
+            <a href="#cookies">Anchor</a><a href="//example.test/x">Protocol relative</a>
+            <a href="https://example.test/x">Absolute</a><a href="mailto:synthetic@example.test">Mail</a>
+            <a href="tel:123">Phone</a><a data-href="/untouched" href="/privacy/">Data</a>
+            <form action="/api/v2/subscription/confirm"></form>
+            </main></body></html>
+            HTML;
+        file_put_contents($this->documentDirectory.'/advertising-consent.html', $document);
+        $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        $this->withHeaders(['Host' => 'visitor.example.test', 'X-Forwarded-Host' => 'visitor.example.test', 'Referer' => 'https://visitor.example.test/'])
+            ->postJson('/api/v2/contact-request', $data)->assertStatus(202)
+        ;
+        $id = DB::table('fiontech_deliveries')->where('kind', 'confirmation')->value('id');
+        (new DeliverFiontechNotification($id))->handle();
+        $messages = Mail::mailer()->getSymfonyTransport()->messages();
+        self::assertCount(1, $messages);
+        $body = $messages->first()->getOriginalMessage()->getTextBody();
+        self::assertTrue((bool) preg_match('~https?://[^\s]+~', $body, $matches), 'Confirmation URL missing');
+        $url = parse_url($matches[0]);
+        self::assertSame(rtrim($backend, '/').'/api/v2/subscription/confirm', preg_replace('/#.*$/', '', $matches[0]));
+        self::assertArrayNotHasKey('query', $url);
+        self::assertTrue((bool) preg_match('/^[a-f0-9]{64}$/D', $url['fragment'] ?? ''), 'Expected confirmation token in fragment');
+        $token = $url['fragment'];
+        self::assertSame('sent', DB::table('fiontech_deliveries')->find($id)->status);
+
+        $page = $this->get('/api/v2/subscription/confirm')->assertOk()
+            ->assertHeader('Referrer-Policy', 'no-referrer')->assertHeader('Cache-Control', 'no-store, private')->getContent()
+        ;
+        $origin = rtrim($frontend, '/');
+        foreach (['href="'.$origin.'/"', 'href="'.$origin.'/privacy/"', "href='".$origin."/privacy/?a=1&amp;b=2#cookies'", 'href="#cookies"', 'href="//example.test/x"', 'href="https://example.test/x"', 'href="mailto:synthetic@example.test"', 'href="tel:123"', 'data-href="/untouched"', 'action="/api/v2/subscription/confirm"', 'fetch(location.pathname'] as $expected) {
+            self::assertStringContainsString($expected, $page);
+        }
+        self::assertSame(1, substr_count($page, '<html'));
+        self::assertSame(1, substr_count($page, '<main>'));
+        self::assertFalse(str_contains($page, $token), 'GET must not expose confirmation token');
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertSame($document, ConsentDocuments::text('advertising'));
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => 'old'])->assertStatus(422);
+        $unsubscribe = $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertOk()->json('unsubscribe');
+        self::assertSame(hash('sha256', $document), DB::table('fiontech_consent_documents')->where('purpose', 'advertising')->value('sha256'));
+        config(['fiontech.subscription_enabled' => false]);
+        $this->get('/api/v2/subscription/unsubscribe')->assertOk()->assertHeader('Referrer-Policy', 'no-referrer')
+            ->assertSee($origin.'/privacy/')->assertSee($origin.'/#cookie-settings')
+        ;
+        self::assertSame('active', DB::table('fiontech_subscriptions')->value('status'));
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $unsubscribe])->assertOk();
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $unsubscribe])->assertOk();
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+    }
+
+    public static function subscriptionOrigins(): array
+    {
+        return [
+            'production pair' => ['https://blog.sulfurfun.ru', 'https://fiontech.ru'],
+            'backend changed' => ['http://127.0.0.1:18725/', 'https://fiontech.ru/'],
+            'frontend changed' => ['https://blog.sulfurfun.ru/', 'http://127.0.0.1:18725/'],
+        ];
+    }
+
+    #[DataProvider('invalidOrigins')]
+    public function testInvalidSubscriptionOriginKeepsContactAndUnsubscribeAvailable(?string $origin): void
+    {
+        config(['app.url' => $origin, 'app.frontend_url' => $origin]);
+        $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        $id = DB::table('fiontech_deliveries')->where('kind', 'confirmation')->value('id');
+        (new DeliverFiontechNotification($id))->handle();
+        self::assertCount(0, Mail::mailer()->getSymfonyTransport()->messages());
+        self::assertSame('pending', DB::table('fiontech_deliveries')->find($id)->status);
+        $this->postJson('/api/v2/contact-request', $this->payload(['email' => null]))->assertStatus(202);
+        self::assertSame(2, DB::table('fiontech_contacts')->count());
+        $this->get('/api/v2/subscription/unsubscribe')->assertOk()->assertSee('https://fiontech.ru/privacy/');
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $unsubscribe = $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertOk()->json('unsubscribe');
+        config(['fiontech.subscription_enabled' => false]);
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $unsubscribe])->assertOk();
+    }
+
+    public static function invalidOrigins(): array
+    {
+        return [
+            [null], [''], ['https://fiontech.ru'], ['https://untrusted.example.test'], ['https://user@blog.sulfurfun.ru'],
+            ['https://blog.sulfurfun.ru?x=1'], ['https://blog.sulfurfun.ru#anything'],
+            ['https://blog.sulfurfun.ru/path'], ['http://blog.sulfurfun.ru'], ['https://blog.sulfurfun.ru//'],
+        ];
+    }
+
+    public function testBackendOriginIsNotValidFrontendNavigation(): void
+    {
+        config(['app.frontend_url' => 'https://blog.sulfurfun.ru']);
+        file_put_contents($this->documentDirectory.'/advertising-consent.html', '<html><main><a href="/privacy/">Policy</a></main></html>');
+        $this->get('/api/v2/subscription/confirm')->assertOk()->assertSee('https://fiontech.ru/privacy/');
+        $this->get('/api/v2/subscription/unsubscribe')->assertOk()->assertSee('https://fiontech.ru/privacy/');
+    }
+
+    private function payload(array $overrides = []): array
+    {
+        return array_replace(['username' => 'SYNTHETIC_MARKER', 'message' => 'Synthetic https://example.test/', 'contact_method' => 'telegram', 'telegram' => 'synthetic_user', 'email' => 'synthetic@example.test', 'contact_consent' => true, 'contact_consent_version' => ConsentDocuments::version('contact'), 'mail_data_consent' => false, 'request_key' => (string) Str::uuid()], $overrides);
+    }
+}
