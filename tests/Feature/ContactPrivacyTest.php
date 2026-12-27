@@ -80,6 +80,9 @@ class ContactPrivacyTest extends TestCase
         self::assertSame(0, DB::table('fiontech_subscriptions')->count());
         self::assertStringNotContainsString('SYNTHETIC_MARKER', DB::table('fiontech_contacts')->value('payload'));
         self::assertSame('SYNTHETIC_MARKER', json_decode(Crypt::decryptString(DB::table('fiontech_contacts')->value('payload')), true)['username']);
+        $this->artisan('fiontech:deliver-pending')->assertExitCode(0);
+        self::assertSame(0, cache('fiontech:scheduler:deliver')['queued']);
+        Queue::assertPushed(DeliverFiontechNotification::class, 2);
         foreach (Queue::pushed(DeliverFiontechNotification::class) as $job) {
             self::assertStringNotContainsString('SYNTHETIC_MARKER', serialize($job));
         }
@@ -126,7 +129,12 @@ class ContactPrivacyTest extends TestCase
         $this->travel(25)->hours();
         $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
         $this->artisan('fiontech:expire-pending')->assertExitCode(0);
-        self::assertSame(0, DB::table('fiontech_subscriptions')->count());
+        self::assertSame('expired', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertNull(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        self::assertNull(DB::table('fiontech_subscriptions')->value('confirm_hash'));
+        self::assertSame(1, DB::table('fiontech_subscription_events')->count());
+        $this->artisan('fiontech:expire-pending')->assertExitCode(0);
+        self::assertSame(0, cache('fiontech:scheduler:expire')['expired']);
         self::assertSame(1, DB::table('fiontech_contacts')->count());
     }
 

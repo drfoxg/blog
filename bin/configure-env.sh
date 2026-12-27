@@ -51,6 +51,8 @@ trap 'rm -f -- "$tmp"' EXIT
     cat <<'DEFAULTS'
 APP_NAME=Laravel
 APP_ENV=production
+FIONTECH_DOCUMENTS_APPROVED=true
+FIONTECH_ANALYTICS_ENABLED=true
 APP_DEBUG=false
 APP_URL=https://blog.sulfurfun.ru
 FRONTEND_URL=https://fiontech.ru

@@ -6,6 +6,7 @@ use App\Http\Contracts\TelegramServiceInterface;
 use App\Services\Fiontech\ConsentDocuments;
 use App\Services\Fiontech\LinkOrigins;
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Support\Facades\Crypt;
@@ -13,15 +14,21 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 
-class DeliverFiontechNotification implements ShouldQueue
+class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
 {
     use Dispatchable;
     use Queueable;
 
+    public int $uniqueFor = 180;
     public int $tries = 1;
     public int $timeout = 30;
 
     public function __construct(public int $deliveryId) {}
+
+    public function uniqueId(): string
+    {
+        return (string) $this->deliveryId;
+    }
 
     public function handle(): void
     {

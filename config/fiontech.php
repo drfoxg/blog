@@ -1,7 +1,7 @@
 <?php
 
 return [
-    'documents_path' => env('FIONTECH_DOCUMENTS_PATH'),
+    'documents_path' => env('FIONTECH_DOCUMENTS_PATH', resource_path('fiontech/consents')),
     'documents_approved' => env('FIONTECH_DOCUMENTS_APPROVED', false),
     'contact_enabled' => env('FIONTECH_CONTACT_ENABLED', false),
     'subscription_enabled' => env('FIONTECH_SUBSCRIPTION_ENABLED', false),
@@ -12,9 +12,9 @@ return [
     'mail_to' => env('FIONTECH_MAIL_TO', 'fiontech.ru@yandex.ru'),
     'mail_from' => env('FIONTECH_MAIL_FROM', env('MAIL_FROM_ADDRESS')),
     'versions' => [
-        'contact' => env('FIONTECH_CONTACT_VERSION', '2026-12-20-r2-draft'),
-        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', '2026-12-20-r2-draft'),
-        'advertising' => env('FIONTECH_ADVERTISING_VERSION', '2026-12-20-r2-draft'),
-        'analytics' => env('FIONTECH_ANALYTICS_VERSION', '2026-12-20-r2-draft'),
+        'contact' => env('FIONTECH_CONTACT_VERSION', '2026-12-21-r3'),
+        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', '2026-12-21-r3'),
+        'advertising' => env('FIONTECH_ADVERTISING_VERSION', '2026-12-21-r3'),
+        'analytics' => env('FIONTECH_ANALYTICS_VERSION', '2026-12-21-r3'),
     ],
 ];
