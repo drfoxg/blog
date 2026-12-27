@@ -242,8 +242,7 @@ jobs:
             docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml up -d
 
             docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan migrate --force --database=mysql_migrator
-            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan optimize
-            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T worker php artisan config:cache:clear
+            docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan optimize:clear
             docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T app php artisan optimize
             docker compose --env-file .env.compose.prod --env-file .env -f docker-compose.prod.yml exec -T worker php artisan config:cache
 
