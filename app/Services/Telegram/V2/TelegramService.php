@@ -54,6 +54,10 @@ class TelegramService extends AbstractTelegramService
 
     public function formatMessage(array $data): string
     {
+        if (isset($data['contact_method'])) {
+            return $this->formatContactRequest($data);
+        }
+
         $lines = [
             '📩 <b>Новая заявка с сайта</b>',
             '',

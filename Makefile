@@ -40,6 +40,8 @@ DB_CONTAINER ?= mysql-dev
 
 ifeq ($(ENV),prod)
 COMPOSE_FILE := docker-compose.prod.yml
+else ifeq ($(ENV),staging)
+COMPOSE_FILE := docker-compose.staging.yml
 else
 COMPOSE_FILE := docker-compose.yml
 endif
@@ -68,11 +70,12 @@ define check_env
 	@test -f "$(ENV_FILE)" || (echo "❌ $(ENV_FILE) not found. Use ENV=dev|staging|prod"; exit 1)
 endef
 
-# Загрузка .env в shell (чтобы TGWS_*, REDIS_PASSWORD подставлялись без WARN)
-define load_env
-	set -a; \
-	source .env || exit 1; \
-	set +a;
+# Compose reads dotenv without executing it as shell code.
+COMPOSE_ARGS = --env-file "$(ENV_FILE)" --env-file .env -f "$(COMPOSE_FILE)"
+
+# Pass database credentials over stdin, outside shell arguments and logs.
+define db_credentials
+docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" sh -ec 'printf "%s\n" "$$DB_PASSWORD" "$$DB_USERNAME" "$$DB_DATABASE"'
 endef
 
 # Защита от случайного down на prod
@@ -96,7 +99,7 @@ endef
 define require_stale_branch
 	@test -n "$(STALE_BRANCH)" || (echo "❌ STALE_BRANCH is required. Usage: make <target> STALE_BRANCH=fix|feat/xxx"; exit 1)
 	@case "$(STALE_BRANCH)" in \
-		$(MAIN_BRANCH)|master|develop) \
+		$(MAIN_BRANCH)|master|develop|staging|production) \
 			echo "❌ cannot use protected branch as STALE_BRANCH: $(STALE_BRANCH)"; exit 1 ;; \
 	esac
 endef
@@ -197,36 +200,34 @@ help:
 
 up:
 	$(call check_env)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" up -d
+	docker compose $(COMPOSE_ARGS) up -d
 
 down:
 	$(call check_env)
 	$(call confirm_prod,down)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" down
+	docker compose $(COMPOSE_ARGS) down
 
 build:
 	$(call check_env)
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" build
+	docker compose $(COMPOSE_ARGS) build
 
 restart: down up
 
 ps:
 	$(call check_env)
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" ps
+	docker compose $(COMPOSE_ARGS) ps
 
 logs:
 	$(call check_env)
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" logs -f $(SERVICE)
+	docker compose $(COMPOSE_ARGS) logs -f $(SERVICE)
 
 pull:
 	$(call check_env)
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" pull
+	docker compose $(COMPOSE_ARGS) pull
 
 config:
 	$(call check_env)
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" config -q
+	docker compose $(COMPOSE_ARGS) config -q
 	@echo "✅ $(ENV) compose OK"
 
 # ---------- migrations / artisan ----------
@@ -234,13 +235,11 @@ config:
 migrate:
 	$(call check_env)
 	$(call confirm_prod,migrate)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" php artisan migrate --force
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" php artisan migrate --force
 
 migrate-status:
 	$(call check_env)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" php artisan migrate:status
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" php artisan migrate:status
 
 migrate-status-all:
 	@for e in dev staging prod; do \
@@ -252,45 +251,40 @@ migrate-status-all:
 seed:
 	$(call check_env)
 	$(call confirm_prod,seed)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" php artisan db:seed --force
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" php artisan db:seed --force
 
 tinker:
 	$(call check_env)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec "$(APP_SERVICE)" php artisan tinker
+	docker compose $(COMPOSE_ARGS) exec "$(APP_SERVICE)" php artisan tinker
 
 shell:
 	$(call check_env)
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec $(if $(strip $(SERVICE)),"$(SERVICE)","$(APP_SERVICE)") sh
+	docker compose $(COMPOSE_ARGS) exec $(if $(strip $(SERVICE)),"$(SERVICE)","$(APP_SERVICE)") sh
 
 optimize:
 	$(call check_env)
 	$(call confirm_prod,optimize)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" php artisan optimize:clear
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" php artisan optimize
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" php artisan optimize:clear
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" php artisan optimize
 
 queue-restart:
 	$(call check_env)
 	$(call confirm_prod,queue-restart)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" php artisan queue:restart
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" php artisan queue:restart
 
 # ---------- code quality ----------
 
 php-cs-fixer:
 	$(call check_env)
-	$(call load_env) \
-	docker compose --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)" exec -T "$(APP_SERVICE)" vendor/bin/php-cs-fixer fix $(ARGS)
+	docker compose $(COMPOSE_ARGS) exec -T "$(APP_SERVICE)" vendor/bin/php-cs-fixer fix $(ARGS)
 
 # ---------- validation ----------
 
 validate-ci:
 	@command -v actionlint >/dev/null 2>&1 || (echo "❌ actionlint not installed. Install: go install github.com/rhysd/actionlint/cmd/actionlint@latest"; exit 1)
 	@echo "▶ actionlint .github/workflows/*.yml"
-	actionlint .github/workflows/*.yml
+	grep -Fx '  queue: max' .github/workflows/deploy.yml >/dev/null
+	actionlint -ignore 'unexpected key "queue" for "concurrency" section' .github/workflows/*.yml
 	@echo "✅ workflows OK"
 
 validate-makefile:
@@ -326,11 +320,8 @@ dump:
 	$(call check_env)
 	@mkdir -p "$(BACKUP_DIR)"
 	@echo "▶ dump $(ENV) via $(DB_CONTAINER) → $(DUMP_FILE)"
-	$(call load_env) \
-	docker exec -e MYSQL_PWD="$$DB_PASSWORD" \
-	            -e DB_USERNAME="$$DB_USERNAME" \
-	            -e DB_DATABASE="$$DB_DATABASE" \
-	  "$(DB_CONTAINER)" sh -c '\
+	@set -o pipefail; $(call db_credentials) | docker exec -i "$(DB_CONTAINER)" sh -ec '\
+		IFS= read -r MYSQL_PWD; IFS= read -r DB_USERNAME; IFS= read -r DB_DATABASE; export MYSQL_PWD; \
 		mysqldump -h 127.0.0.1 -u "$$DB_USERNAME" \
 		--single-transaction --no-tablespaces --routines --triggers --events "$$DB_DATABASE"' \
 		> "$(DUMP_FILE)"
@@ -342,13 +333,9 @@ restore:
 	@test -f "$(FILE)" || (echo "❌ $(FILE) not found"; exit 1)
 	$(call confirm_prod,restore)
 	@echo "▶ restore $(FILE) → $(ENV) via $(DB_CONTAINER)"
-	$(call load_env) \
-	docker exec -i -e MYSQL_PWD="$$DB_PASSWORD" \
-	               -e DB_USERNAME="$$DB_USERNAME" \
-	               -e DB_DATABASE="$$DB_DATABASE" \
-	  "$(DB_CONTAINER)" sh -c '\
-		mysql -h 127.0.0.1 -u "$$DB_USERNAME" "$$DB_DATABASE"' \
-		< "$(FILE)"
+	@set -o pipefail; { $(call db_credentials) && cat "$(FILE)"; } | docker exec -i "$(DB_CONTAINER)" sh -ec '\
+		IFS= read -r MYSQL_PWD; IFS= read -r DB_USERNAME; IFS= read -r DB_DATABASE; export MYSQL_PWD; \
+		mysql -h 127.0.0.1 -u "$$DB_USERNAME" "$$DB_DATABASE"'
 	@echo "✅ restored $(FILE) → $(ENV)"
 
 # ---------- rollout (zero-downtime, если установлен docker rollout) ----------
@@ -357,8 +344,7 @@ rollout:
 	$(call check_env)
 	$(call confirm_prod,rollout)
 	@command -v docker-rollout >/dev/null 2>&1 || (echo "❌ docker-rollout not installed"; exit 1)
-	$(call load_env) \
-	docker rollout "$(APP_SERVICE)" --env-file "$(ENV_FILE)" -f "$(COMPOSE_FILE)"
+	docker rollout "$(APP_SERVICE)" $(COMPOSE_ARGS)
 
 # ---------- git: PR workflow ----------
 
@@ -445,10 +431,14 @@ git-sync-env:
 	echo "▶ git fetch origin $$SOURCE_BRANCH"; \
 	git fetch origin "$$SOURCE_BRANCH"; \
 	echo "▶ git merge origin/$$SOURCE_BRANCH"; \
-	git merge "origin/$$SOURCE_BRANCH"; \
+	git merge --ff-only "origin/$$SOURCE_BRANCH"; \
 	echo "▶ git push"; \
-	git push; \
 	COMMIT_SHA=$$(git rev-parse HEAD); \
+	[[ "$$COMMIT_SHA" == "$$(git rev-parse "origin/$$SOURCE_BRANCH")" ]]; \
+	git push; \
+	if [[ "$(ENV_BRANCH)" == staging ]]; then \
+		$(MAKE) wait-workflow WORKFLOW="$(CI_WORKFLOW)" BRANCH=staging COMMIT_SHA="$$COMMIT_SHA"; \
+	fi; \
 	$(MAKE) wait-workflow WORKFLOW="$(DEPLOY_WORKFLOW)" BRANCH="$(ENV_BRANCH)" COMMIT_SHA="$$COMMIT_SHA"; \
 	echo "✅ $(ENV_BRANCH) synced and deployment completed"
 
@@ -461,6 +451,17 @@ git-sync-all-envs:
 
 release:
 	$(call require_stale_branch)
+	@set -euo pipefail; \
+	if command -v flock >/dev/null; then \
+		exec 9>"$$(git rev-parse --absolute-git-dir)/release.lock"; \
+		flock -n 9 || { echo "Release already running in this checkout" >&2; exit 1; }; \
+	elif [[ "$$(uname -s)" == Linux ]]; then \
+		echo "flock is required on Linux" >&2; exit 1; \
+	fi; \
+	$(MAKE) release-locked STALE_BRANCH="$(STALE_BRANCH)"
+
+.PHONY: release-locked
+release-locked:
 	$(MAKE) git-pr STALE_BRANCH="$(STALE_BRANCH)"
 	$(MAKE) git-pr-checks STALE_BRANCH="$(STALE_BRANCH)"
 	$(MAKE) git-pr-merge STALE_BRANCH="$(STALE_BRANCH)"
@@ -507,7 +508,7 @@ git-clean-merged:
 	@echo "▶ deleting local branches merged into $(MAIN_BRANCH) (except $(MAIN_BRANCH)/master/develop)"
 	@git branch --merged "$(MAIN_BRANCH)" \
 		| sed 's/^[* ] //' \
-		| grep -vE '^($(MAIN_BRANCH)|master|develop)$$' \
+		| grep -vE '^($(MAIN_BRANCH)|master|develop|staging|production)$$' \
 		| grep -v '^$$' \
 		| xargs -r -n1 git branch -d
 

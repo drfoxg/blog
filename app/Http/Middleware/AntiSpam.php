@@ -9,6 +9,16 @@ class AntiSpam
 {
     public function handle(Request $request, \Closure $next): Response
     {
+        // Новая форма сообщает об отказе и допускает ссылки в описании задачи.
+        if ($request->routeIs('feedback.contact')) {
+            $message = $request->input('message');
+            if ($request->filled('company') || (is_string($message) && $this->hasRepeatedWords($message))) {
+                return response()->json(['accepted' => false, 'message' => 'Заявка не принята.'], 422);
+            }
+
+            return $next($request);
+        }
+
         /*
          * Honeypot
          * Поле должно существовать в форме, но быть пустым
@@ -65,7 +75,7 @@ class AntiSpam
         }
 
         // повторяющиеся слова
-        if (preg_match('/(\b\w+\b)(?:\s+\1){3,}/iu', $text)) {
+        if ($this->hasRepeatedWords($text)) {
             return true;
         }
 
@@ -75,5 +85,10 @@ class AntiSpam
         }
 
         return false;
+    }
+
+    private function hasRepeatedWords(string $text): bool
+    {
+        return 1 === preg_match('/(\b\w+\b)(?:\s+\1){3,}/iu', $text);
     }
 }

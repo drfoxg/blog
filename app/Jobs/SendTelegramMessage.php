@@ -38,19 +38,18 @@ class SendTelegramMessage implements ShouldQueue
 
     public function handle(TelegramServiceInterface $telegram): void
     {
-        // Если здесь Exception — Laravel сам:
-        // 1. Ловит ошибку
-        // 2. Ждёт backoff[0] = 10 сек
-        // 3. Повторяет (попытка 2)
-        // 4. Если опять ошибка — ждёт 60 сек
-        // 5. Повторяет (попытка 3)
-        // 6. Если опять ошибка — вызывает failed()
+        try {
+            $sent = $telegram->sendMessage($telegram->formatMessage($this->data));
+        } catch (\Throwable $exception) {
+            // HTTP-исключения могут содержать адрес с токеном и текст запроса.
+            throw new \RuntimeException('Telegram transport failed');
+        }
 
-        $telegram->sendMessage($telegram->formatMessage($this->data));
+        if (!$sent) {
+            throw new \RuntimeException('Telegram transport rejected message');
+        }
 
-        Log::info('Telegram message sent', [
-            'data' => $this->data,
-        ]);
+        Log::info('Telegram message sent');
     }
 
     /**
@@ -58,12 +57,6 @@ class SendTelegramMessage implements ShouldQueue
      */
     public function failed(\Throwable $exception): void
     {
-        $telegram = app(TelegramServiceInterface::class);
-
-        Log::error('Telegram send failed permanently', [
-            'error' => $exception->getMessage(),
-            'data' => $this->data,
-            'message' => $telegram->formatMessage($this->data),
-        ]);
+        Log::error('Telegram send failed permanently');
     }
 }

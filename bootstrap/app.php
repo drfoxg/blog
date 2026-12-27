@@ -3,6 +3,7 @@
 use App\Http\Middleware\AntiSpam;
 use App\Http\Middleware\ApiDeprecated;
 use App\Http\Middleware\MeasureRequestTime;
+use App\Http\Middleware\NoStoreFiontechResponses;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -17,6 +18,8 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware) {
+        $middleware->prepend(NoStoreFiontechResponses::class);
+
         $proxies = array_filter(array_map(
             'trim',
             explode(',', env('TRUSTED_PROXIES', ''))
