@@ -3,7 +3,9 @@
 namespace App\Services\Fiontech;
 
 use App\Jobs\DeliverFiontechNotification;
+use Illuminate\Bus\UniqueLock;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -51,18 +53,34 @@ class ContactIntake
         }
     }
 
-    public static function dispatch(int $id): void
+    public static function dispatch(int $id, ?string $kind = null): bool
     {
         try {
-            $kind = DB::table('fiontech_deliveries')->where('id', $id)->value('kind');
+            $kind ??= DB::table('fiontech_deliveries')->where('id', $id)->value('kind');
             if (!$kind || !ConsentDocuments::enabled('telegram' === $kind ? 'telegram' : 'mail')
                 || ('confirmation' === $kind && !ConsentDocuments::enabled('subscription'))) {
-                return;
+                return false;
             }
-            Bus::dispatch(new DeliverFiontechNotification($id));
+            $job = new DeliverFiontechNotification($id);
+            $lock = new UniqueLock(Cache::store());
+            if (!$lock->acquire($job)) {
+                return false;
+            }
+
+            try {
+                Bus::dispatch($job);
+            } catch (\Throwable $error) {
+                $lock->release($job);
+
+                throw $error;
+            }
+
+            return true;
         } catch (\Throwable) {
             // The committed outbox row remains recoverable.
             Log::warning('Fiontech notification dispatch unavailable');
+
+            return false;
         }
     }
 }
