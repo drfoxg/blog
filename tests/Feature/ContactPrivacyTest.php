@@ -462,6 +462,47 @@ class ContactPrivacyTest extends TestCase
         self::assertSame(1, DB::table('fiontech_deliveries')->where('kind', 'test-news')->where('status', 'pending')->count());
     }
 
+    public function testSubscriptionResetIsScopedAndRequiresExplicitDeletion(): void
+    {
+        $email = 'synthetic@example.test';
+        $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
+        $id = DB::table('fiontech_subscriptions')->value('id');
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $job = new DeliverFiontechNotification(DB::table('fiontech_deliveries')->where('subscription_id', $id)->value('id'));
+        $job->handle();
+        app(Subscriptions::class)->confirm($token, ConsentDocuments::version('advertising'));
+        $this->artisan('fiontech:subscription-test', ['email' => 'other@example.test', '--yes' => true])->assertExitCode(0);
+        $this->artisan('fiontech:subscription-reset', ['email' => $email])->assertExitCode(0);
+        $this->artisan('fiontech:subscription-reset', ['email' => '*', '--yes' => true])->assertExitCode(1);
+        self::assertSame(2, DB::table('fiontech_subscriptions')->count());
+        self::assertSame(2, DB::table('fiontech_subscription_events')->where('subscription_id', $id)->count());
+        $this->artisan('fiontech:subscription-reset', ['email' => strtoupper($email), '--yes' => true])->assertExitCode(0);
+        self::assertSame(0, DB::table('fiontech_subscription_events')->where('subscription_id', $id)->count());
+        self::assertSame(0, DB::table('fiontech_deliveries')->where('subscription_id', $id)->count());
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+        self::assertSame(2, DB::table('fiontech_deliveries')->whereNotNull('contact_id')->count());
+        self::assertSame(Subscriptions::emailHash('other@example.test'), DB::table('fiontech_subscriptions')->sole()->email_hash);
+        $this->artisan('fiontech:subscription-reset', ['email' => $email, '--yes' => true])->assertExitCode(0);
+        $this->artisan('fiontech:subscription-test', ['email' => $email, '--yes' => true])->assertExitCode(0);
+        self::assertSame(2, DB::table('fiontech_subscriptions')->count());
+        self::assertNull(app(Subscriptions::class)->status($token, 'confirm'));
+    }
+
+    public function testSubscriptionResetBlocksInFlightDeliveryAndInvalidatesQueuedJob(): void
+    {
+        $args = ['email' => 'subscriber@example.test', '--yes' => true];
+        $this->artisan('fiontech:subscription-test', $args)->assertExitCode(0);
+        $id = DB::table('fiontech_deliveries')->value('id');
+        DB::table('fiontech_deliveries')->where('id', $id)->update(['status' => 'processing']);
+        $this->artisan('fiontech:subscription-reset', $args)->assertExitCode(1);
+        self::assertSame(1, DB::table('fiontech_subscriptions')->count());
+        DB::table('fiontech_deliveries')->where('id', $id)->update(['status' => 'pending']);
+        $this->artisan('fiontech:subscription-reset', $args)->assertExitCode(0);
+        (new DeliverFiontechNotification($id))->handle();
+        self::assertCount(0, Mail::mailer()->getSymfonyTransport()->messages());
+    }
+
     public function testUnsubscribeCancelsQueuedTestNews(): void
     {
         $this->artisan('fiontech:subscription-test', ['email' => 'synthetic@example.test', '--yes' => true])->assertExitCode(0);
