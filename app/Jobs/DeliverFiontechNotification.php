@@ -88,10 +88,15 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
                         return;
                     }
                     $url = $this->frontend().'/subscription/unsubscribe/#'.$token;
+                    $backend = LinkOrigins::trusted(config('app.url'), 'https://blog.sulfurfun.ru')
+                        ?? throw new \RuntimeException('Untrusted unsubscribe origin');
+                    $ticket = Crypt::encryptString('unsubscribe:'.$token);
+                    $oneClick = $backend.'/api/v2/subscription/one-click?ticket='.rawurlencode($ticket);
                     $this->mail(
                         Crypt::decryptString($subscription->email),
                         'Fiontech: тестовое новостное письмо',
-                        "Вы подтвердили подписку на письма Fiontech. Это тестовое письмо для проверки доставки и отписки.\n\nОтписаться: ".$url
+                        "Вы подтвердили подписку на письма Fiontech. Это тестовое письмо для проверки доставки и отписки.\n\nОтписаться: ".$url,
+                        oneClick: $oneClick
                     );
                 } elseif (!$subscription || 'pending' !== $subscription->status || (null !== $subscription->expires_at && $subscription->expires_at <= now()->toDateTimeString()) || !$subscription->confirm_secret) {
                     $this->finish($claim, ['status' => 'cancelled']);
@@ -123,7 +128,7 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
             ?? throw new \RuntimeException('Untrusted subscription link origin');
     }
 
-    private function mail(string $to, string $subject, ?string $body, array $data = []): void
+    private function mail(string $to, string $subject, ?string $body, array $data = [], ?string $oneClick = null): void
     {
         $from = config('fiontech.mail_from');
         $driver = config('mail.default');
@@ -133,7 +138,15 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
         if (ConsentDocuments::testMode() && 'smtp' === $driver && (!in_array(config('mail.mailers.smtp.host'), ['127.0.0.1', 'localhost'], true) || config('mail.mailers.smtp.url'))) {
             throw new \RuntimeException('Nonlocal test mail transport blocked');
         }
-        $address = fn ($message) => $message->from($from)->to($to)->subject($subject);
+        $address = function ($message) use ($from, $to, $subject, $oneClick) {
+            $message->from($from)->to($to)->subject($subject);
+            if (null !== $oneClick) {
+                $headers = $message->getSymfonyMessage()->getHeaders();
+                $headers->addTextHeader('Precedence', 'bulk');
+                $headers->addTextHeader('List-Unsubscribe', '<'.$oneClick.'>');
+                $headers->addTextHeader('List-Unsubscribe-Post', 'List-Unsubscribe=One-Click');
+            }
+        };
         $sent = null === $body
             ? Mail::send(['html' => 'mail.subscription', 'text' => 'mail.subscription-text'], $data, $address)
             : Mail::raw($body, $address);
