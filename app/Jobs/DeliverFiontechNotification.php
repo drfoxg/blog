@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Http\Contracts\TelegramServiceInterface;
 use App\Services\Fiontech\ConsentDocuments;
 use App\Services\Fiontech\LinkOrigins;
+use App\Services\Fiontech\NewsDigest;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -81,21 +82,28 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
 
                         return;
                     }
-                    $token = Crypt::decryptString($row->secret);
-                    if (!hash_equals($subscription->unsubscribe_hash, hash('sha256', $token))) {
+                    $payload = Crypt::decryptString($row->secret);
+                    // A delivery queued before this release contains only the old token.
+                    $news = str_starts_with($payload, '{') ? json_decode($payload, true, 512, JSON_THROW_ON_ERROR) : ['token' => $payload, 'item' => NewsDigest::items()[0]];
+                    $token = $news['token'];
+                    $hash = hash('sha256', $token);
+                    if (!hash_equals($subscription->unsubscribe_hash, $hash) && !hash_equals($subscription->test_unsubscribe_hash ?? '', $hash)) {
                         $this->finish($claim, ['status' => 'cancelled']);
 
                         return;
                     }
-                    $url = $this->frontend().'/subscription/unsubscribe/#'.$token;
+                    $site = $this->frontend();
+                    $url = $site.'/subscription/unsubscribe/#'.$token;
                     $backend = LinkOrigins::trusted(config('app.url'), 'https://blog.sulfurfun.ru')
                         ?? throw new \RuntimeException('Untrusted unsubscribe origin');
                     $ticket = Crypt::encryptString('unsubscribe:'.$token);
                     $oneClick = $backend.'/api/v2/subscription/one-click?ticket='.rawurlencode($ticket);
+                    $recipient = Crypt::decryptString($subscription->email);
                     $this->mail(
-                        Crypt::decryptString($subscription->email),
-                        'Fiontech: тестовое новостное письмо',
-                        "Вы подтвердили подписку на письма Fiontech. Это тестовое письмо для проверки доставки и отписки.\n\nОтписаться: ".$url,
+                        $recipient,
+                        'Новость из мира AI: '.$news['item']['title'].' | Fiontech',
+                        null,
+                        ['site' => $site, 'url' => $url, 'email' => config('fiontech.mail_to'), 'year' => now()->year, 'recipient' => $recipient, 'item' => $news['item']],
                         oneClick: $oneClick
                     );
                 } elseif (!$subscription || 'pending' !== $subscription->status || (null !== $subscription->expires_at && $subscription->expires_at <= now()->toDateTimeString()) || !$subscription->confirm_secret) {
@@ -147,8 +155,9 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
                 $headers->addTextHeader('List-Unsubscribe-Post', 'List-Unsubscribe=One-Click');
             }
         };
+        $view = null === $oneClick ? 'mail.subscription' : 'mail.news';
         $sent = null === $body
-            ? Mail::send(['html' => 'mail.subscription', 'text' => 'mail.subscription-text'], $data, $address)
+            ? Mail::send(['html' => $view, 'text' => $view.'-text'], $data, $address)
             : Mail::raw($body, $address);
         if (null === $sent) {
             throw new \RuntimeException('Mail not accepted');

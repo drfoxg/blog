@@ -2,6 +2,7 @@
 
 namespace App\Services\Fiontech;
 
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 
@@ -40,7 +41,7 @@ class Subscriptions
             'email' => Crypt::encryptString($email), 'status' => 'pending', 'mail_version' => $version, 'mail_consented_at' => $now,
             'confirm_hash' => hash('sha256', $token), 'confirm_secret' => Crypt::encryptString($token),
             'expires_at' => null, 'advertising_version' => null, 'advertising_consented_at' => null,
-            'revoked_at' => null, 'unsubscribe_hash' => null, 'updated_at' => $now,
+            'revoked_at' => null, 'unsubscribe_hash' => null, 'test_unsubscribe_hash' => null, 'updated_at' => $now,
         ]);
         $this->recordEvent($record->id, 'mail-data', $version, 'accept');
 
@@ -49,8 +50,9 @@ class Subscriptions
 
     public function status(string $token, string $action): ?object
     {
-        $column = 'confirm' === $action ? 'confirm_hash' : 'unsubscribe_hash';
-        $record = DB::table('fiontech_subscriptions')->where($column, hash('sha256', $token))->first();
+        $record = 'confirm' === $action
+            ? DB::table('fiontech_subscriptions')->where('confirm_hash', hash('sha256', $token))->first()
+            : $this->unsubscribeQuery($token)->first();
         if (!$record || ('pending' === $record->status && ($this->expired($record) || !ConsentDocuments::enabled('subscription')))) {
             return null;
         }
@@ -79,30 +81,44 @@ class Subscriptions
                 'mail_version' => ConsentDocuments::version('mail-data'), 'mail_consented_at' => $renew ? now() : $record->mail_consented_at,
                 'revoked_at' => null, 'status' => 'active', 'advertising_version' => $version, 'advertising_consented_at' => now(),
                 'confirm_secret' => null, 'expires_at' => null,
-                'unsubscribe_hash' => hash('sha256', $unsubscribe), 'updated_at' => now(),
+                'unsubscribe_hash' => hash('sha256', $unsubscribe), 'test_unsubscribe_hash' => null, 'updated_at' => now(),
             ]);
             DB::table('fiontech_deliveries')->where('subscription_id', $record->id)->whereIn('status', ['pending', 'processing'])->update(['status' => 'cancelled', 'secret' => null]);
             $this->recordEvent($record->id, 'advertising', $version, 'accept');
 
-            $test = DB::table('fiontech_deliveries')->where('subscription_id', $record->id)
-                ->whereIn('kind', ['confirmation', 'test-confirmation'])->latest('id')->value('kind')
-            ;
-            if ('test-confirmation' === $test) {
-                $id = DB::table('fiontech_deliveries')->insertGetId([
-                    'kind' => 'test-news', 'subscription_id' => $record->id, 'available_at' => now(),
-                    'secret' => Crypt::encryptString($unsubscribe),
-                ]);
-                DB::afterCommit(fn () => ContactIntake::dispatch($id));
+            if ($this->isTestSubscription($record->id)) {
+                NewsDigest::enqueue($record->id, $unsubscribe);
             }
 
             return $unsubscribe;
         });
     }
 
+    public function sendTestNews(string $email): ?int
+    {
+        return DB::transaction(function () use ($email) {
+            $record = DB::table('fiontech_subscriptions')->where('email_hash', self::emailHash($email))->lockForUpdate()->first();
+            if (!$record || 'active' !== $record->status || !$record->unsubscribe_hash
+                || $record->mail_version !== ConsentDocuments::version('mail-data')
+                || $record->advertising_version !== ConsentDocuments::version('advertising')) {
+                return null;
+            }
+            if (!$this->isTestSubscription($record->id)) {
+                return null;
+            }
+            // Keep existing unsubscribe links usable without retaining the original token.
+            $token = hash_hmac('sha256', 'fiontech-test-news:'.$record->unsubscribe_hash, config('app.key'));
+            DB::table('fiontech_subscriptions')->where('id', $record->id)->update(['test_unsubscribe_hash' => hash('sha256', $token)]);
+
+            return NewsDigest::enqueue($record->id, $token);
+        });
+    }
+
     public function unsubscribe(string $value, bool $byEmail = false): bool
     {
         return DB::transaction(function () use ($value, $byEmail) {
-            $record = DB::table('fiontech_subscriptions')->where($byEmail ? 'email_hash' : 'unsubscribe_hash', $byEmail ? self::emailHash($value) : hash('sha256', $value))->lockForUpdate()->first();
+            $query = $byEmail ? DB::table('fiontech_subscriptions')->where('email_hash', self::emailHash($value)) : $this->unsubscribeQuery($value);
+            $record = $query->lockForUpdate()->first();
             if (!$record) {
                 return false;
             }
@@ -116,6 +132,20 @@ class Subscriptions
 
             return true;
         });
+    }
+
+    private function isTestSubscription(int $id): bool
+    {
+        return 'test-confirmation' === DB::table('fiontech_deliveries')->where('subscription_id', $id)
+            ->whereIn('kind', ['confirmation', 'test-confirmation'])->latest('id')->value('kind')
+        ;
+    }
+
+    private function unsubscribeQuery(string $token): Builder
+    {
+        $hash = hash('sha256', $token);
+
+        return DB::table('fiontech_subscriptions')->where('unsubscribe_hash', $hash)->orWhere('test_unsubscribe_hash', $hash);
     }
 
     private function expired(object $record): bool

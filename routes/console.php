@@ -84,6 +84,25 @@ Artisan::command('fiontech:subscription-test {email} {--yes : Подтверди
     return $queued ? 0 : 1;
 })->purpose('Отправить тестовое подтверждение и после согласия одно тестовое новостное письмо');
 
+Artisan::command('fiontech:news-test {email} {--yes : Отправить одну новость на свой тестовый адрес}', function () {
+    $email = trim($this->argument('email'));
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 254 || !ConsentDocuments::enabled('mail')
+        || !ConsentDocuments::enabled('subscription') || !$this->option('yes')) {
+        $this->error('Проверьте email, доступность почты и подписки. Для своего адреса укажите --yes.');
+
+        return 1;
+    }
+    $id = app(Subscriptions::class)->sendTestNews($email);
+    if (null === $id) {
+        $this->error('Нужна активная тестовая подписка с действующими согласиями.');
+
+        return 1;
+    }
+    $this->info("Доставка #{$id}. Новость поставлена на отправку.");
+
+    return 0;
+})->purpose('Отправить следующую новость AI активному тестовому подписчику');
+
 Artisan::command('fiontech:subscription-reset {email} {--yes : Удалить подписку, события согласия и доставки}', function () {
     $email = trim($this->argument('email'));
     if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 254) {

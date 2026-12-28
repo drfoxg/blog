@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Jobs\DeliverFiontechNotification;
 use App\Jobs\SendTelegramMessage;
 use App\Services\Fiontech\ConsentDocuments;
+use App\Services\Fiontech\NewsDigest;
 use App\Services\Fiontech\Subscriptions;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Crypt;
@@ -55,6 +56,7 @@ class ContactPrivacyTest extends TestCase
         config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:', 'cache.default' => 'array', 'queue.default' => 'sync', 'mail.default' => 'array']);
         (require database_path('migrations/2026_12_20_000000_create_fiontech_contact_tables.php'))->up();
         (require database_path('migrations/2026_12_28_000000_add_fiontech_delivery_secret.php'))->up();
+        (require database_path('migrations/2026_12_28_010000_create_fiontech_news_cursor.php'))->up();
         Http::preventStrayRequests();
         Queue::fake();
     }
@@ -117,6 +119,7 @@ class ContactPrivacyTest extends TestCase
         self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
         self::assertSame(5, DB::table('fiontech_subscription_events')->count());
         self::assertSame(0, DB::table('fiontech_deliveries')->where('kind', 'test-news')->count());
+        $this->artisan('fiontech:news-test', ['email' => 'synthetic@example.test', '--yes' => true])->assertExitCode(1);
     }
 
     public function testSubscriptionDisabledAndExpired(): void
@@ -460,6 +463,49 @@ class ContactPrivacyTest extends TestCase
         self::assertSame(5, DB::table('fiontech_subscription_events')->count());
         Queue::assertPushed(DeliverFiontechNotification::class, 3);
         self::assertSame(1, DB::table('fiontech_deliveries')->where('kind', 'test-news')->where('status', 'pending')->count());
+    }
+
+    public function testNewsRotationAndManualTestDelivery(): void
+    {
+        $args = ['email' => 'synthetic@example.test', '--yes' => true];
+        $this->artisan('fiontech:news-test', $args)->assertExitCode(1);
+        $this->artisan('fiontech:subscription-test', $args)->assertExitCode(0);
+        $this->artisan('fiontech:news-test', $args)->assertExitCode(1);
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $original = app(Subscriptions::class)->confirm($token, ConsentDocuments::version('advertising'));
+        $this->artisan('fiontech:news-test', ['email' => $args['email']])->assertExitCode(1);
+        $items = NewsDigest::items();
+        self::assertCount(30, $items);
+        self::assertCount(5, array_unique(array_column($items, 'url')));
+        self::assertCount(30, array_unique(array_column($items, 'text')));
+        for ($i = 1; $i <= 30; ++$i) {
+            $this->artisan('fiontech:news-test', $args)->assertExitCode(0);
+        }
+        $rows = DB::table('fiontech_deliveries')->where('kind', 'test-news')->orderBy('id')->get();
+        self::assertCount(31, $rows);
+        foreach ($rows as $i => $row) {
+            $payload = json_decode(Crypt::decryptString($row->secret), true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame($items[$i % 30], $payload['item']);
+        }
+        $this->postJson('/api/v2/subscription/status', ['action' => 'unsubscribe', 'token' => $original])->assertOk();
+        $job = new DeliverFiontechNotification($rows[1]->id);
+        config(['app.url' => 'https://invalid.example.test']);
+        $job->handle();
+        self::assertSame($rows[1]->secret, DB::table('fiontech_deliveries')->find($rows[1]->id)->secret);
+        $this->travel(6)->minutes();
+        config(['app.url' => 'https://blog.sulfurfun.ru']);
+        $job->handle();
+        $letter = Mail::mailer()->getSymfonyTransport()->messages()->sole()->getOriginalMessage();
+        self::assertStringContainsString('multipart/alternative', $letter->toString());
+        foreach ([$letter->getTextBody(), $letter->getHtmlBody()] as $body) {
+            foreach (['Новость из мира AI', $items[1]['title'], $items[1]['text'], $items[1]['url'], 'Отписаться от рассылки', 'synthetic@example.test', 'owner@example.test', 'https://fiontech.ru/privacy/'] as $value) {
+                self::assertStringContainsString($value, $body);
+            }
+        }
+        self::assertSame(1, preg_match('~subscription/unsubscribe/#([a-f0-9]{64})~', $letter->getTextBody(), $match));
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $match[1]])->assertOk();
+        $this->artisan('fiontech:news-test', $args)->assertExitCode(1);
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
     }
 
     public function testOneClickHeadersAndUnsubscribeAreScopedToNews(): void
