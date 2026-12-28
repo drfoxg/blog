@@ -33,6 +33,7 @@ Route::post('/v2/contact-request', [FeedbackV2::class, 'sendContact'])
 Route::prefix('v2')->group(function () {
     Route::get('/form-config', [PrivacyController::class, 'settings'])->middleware('throttle:60,1,fiontech-config')->name('fiontech.settings');
     Route::post('/analytics-consent', [PrivacyController::class, 'analytics'])->middleware('throttle:15,1,fiontech-analytics')->name('fiontech.analytics');
+    Route::post('/subscription/one-click', [PrivacyController::class, 'oneClick'])->middleware('throttle:60,1,fiontech-one-click')->name('fiontech.one-click');
     Route::post('/subscription/status', [PrivacyController::class, 'subscriptionStatus'])->middleware('throttle:30,1,fiontech-subscription-status')->name('fiontech.status');
     Route::get('/subscription/confirm', [PrivacyController::class, 'confirmPage'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm-page');
     Route::post('/subscription/confirm', [PrivacyController::class, 'confirm'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm');

@@ -462,6 +462,51 @@ class ContactPrivacyTest extends TestCase
         self::assertSame(1, DB::table('fiontech_deliveries')->where('kind', 'test-news')->where('status', 'pending')->count());
     }
 
+    public function testOneClickHeadersAndUnsubscribeAreScopedToNews(): void
+    {
+        config(['app.url' => 'https://blog.sulfurfun.ru']);
+        $this->artisan('fiontech:subscription-test', ['email' => 'synthetic@example.test', '--yes' => true])->assertExitCode(0);
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        (new DeliverFiontechNotification(DB::table('fiontech_deliveries')->value('id')))->handle();
+        $unsubscribe = app(Subscriptions::class)->confirm($token, ConsentDocuments::version('advertising'));
+        (new DeliverFiontechNotification(DB::table('fiontech_deliveries')->where('kind', 'test-news')->value('id')))->handle();
+        $messages = Mail::mailer()->getSymfonyTransport()->messages();
+        self::assertCount(2, $messages);
+        $confirmation = $messages->first()->getOriginalMessage()->getHeaders();
+        foreach (['Precedence', 'List-Unsubscribe', 'List-Unsubscribe-Post'] as $name) {
+            self::assertFalse($confirmation->has($name));
+        }
+        $news = $messages->last()->getOriginalMessage();
+        $headers = $news->getHeaders();
+        self::assertSame('bulk', $headers->get('Precedence')->getBodyAsString());
+        self::assertSame('List-Unsubscribe=One-Click', $headers->get('List-Unsubscribe-Post')->getBodyAsString());
+        $link = $headers->get('List-Unsubscribe')->getBodyAsString();
+        self::assertStringContainsString('List-Unsubscribe: '.$link, $news->toString());
+        self::assertStringContainsString('List-Unsubscribe-Post: List-Unsubscribe=One-Click', $news->toString());
+        self::assertMatchesRegularExpression('~^<https://blog[.]sulfurfun[.]ru/api/v2/subscription/one-click[?]ticket=[^>]+>$~D', $link);
+        self::assertStringNotContainsString($unsubscribe, $link);
+        self::assertStringNotContainsString('synthetic@example.test', $link);
+        self::assertStringContainsString('https://fiontech.ru/subscription/unsubscribe/#'.$unsubscribe, $news->getTextBody());
+        $path = substr($link, 1, -1);
+        $payload = ['List-Unsubscribe' => 'One-Click'];
+        $this->get($path)->assertStatus(405)->assertHeader('Cache-Control', 'no-store, private');
+        $this->post($path)->assertStatus(400);
+        $this->postJson($path, $payload)->assertStatus(400);
+        $this->post($path, ['List-Unsubscribe' => 'wrong'])->assertStatus(400);
+        $this->post($path.'x', $payload)->assertStatus(400);
+        $this->post('/api/v2/subscription/one-click?ticket[]=bad', $payload)->assertStatus(400);
+        $this->post($path, ['List-Unsubscribe' => ['One-Click']])->assertStatus(400);
+        $this->post('/api/v2/subscription/one-click?ticket='.rawurlencode(Crypt::encryptString($token)), $payload)->assertStatus(400);
+        self::assertSame('active', DB::table('fiontech_subscriptions')->value('status'));
+        $this->post($path, $payload)->assertNoContent()->assertHeader('Cache-Control', 'no-store, private');
+        $this->post($path, $payload, ['Content-Type' => 'multipart/form-data; boundary=test'])->assertNoContent();
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertSame(1, DB::table('fiontech_subscription_events')->where('action', 'revoke')->count());
+        app(Subscriptions::class)->confirm($token, ConsentDocuments::version('advertising'), ConsentDocuments::version('mail-data'));
+        $this->post($path, $payload)->assertNotFound();
+        self::assertSame('active', DB::table('fiontech_subscriptions')->value('status'));
+    }
+
     public function testSubscriptionResetIsScopedAndRequiresExplicitDeletion(): void
     {
         $email = 'synthetic@example.test';

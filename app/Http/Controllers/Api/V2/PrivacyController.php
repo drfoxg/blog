@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Services\Fiontech\ConsentDocuments;
 use App\Services\Fiontech\LinkOrigins;
 use App\Services\Fiontech\Subscriptions;
+use Illuminate\Contracts\Encryption\DecryptException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
@@ -91,6 +93,27 @@ class PrivacyController extends Controller
         } catch (\Throwable) {
             return response()->json(['accepted' => false], 503);
         }
+    }
+
+    public function oneClick(Request $request, Subscriptions $subscriptions)
+    {
+        $ticket = $request->query->all()['ticket'] ?? null;
+        if (!is_string($ticket) || '' === $ticket || strlen($ticket) > 1024 || base64_encode(base64_decode($ticket, true) ?: '') !== $ticket
+            || 'One-Click' !== ($request->request->all()['List-Unsubscribe'] ?? null)
+            || !in_array($request->getContentTypeFormat(), ['form', 'multipart'], true)) {
+            return response()->noContent(400);
+        }
+
+        try {
+            $value = Crypt::decryptString($ticket);
+        } catch (DecryptException) {
+            return response()->noContent(400);
+        }
+        if (!preg_match('/^unsubscribe:([a-f0-9]{64})$/D', $value, $matches)) {
+            return response()->noContent(400);
+        }
+
+        return response()->noContent($subscriptions->unsubscribe($matches[1]) ? 204 : 404);
     }
 
     public function subscriptionStatus(Request $request, Subscriptions $subscriptions)
