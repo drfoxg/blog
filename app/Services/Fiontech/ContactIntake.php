@@ -58,7 +58,7 @@ class ContactIntake
         try {
             $kind ??= DB::table('fiontech_deliveries')->where('id', $id)->value('kind');
             if (!$kind || !ConsentDocuments::enabled('telegram' === $kind ? 'telegram' : 'mail')
-                || ('confirmation' === $kind && !ConsentDocuments::enabled('subscription'))) {
+                || (in_array($kind, ['confirmation', 'test-confirmation', 'test-news'], true) && !ConsentDocuments::enabled('subscription'))) {
                 return false;
             }
             $job = new DeliverFiontechNotification($id);

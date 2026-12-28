@@ -21,7 +21,8 @@ class FiontechCacheHeadersTest extends TestCase
             $this->postJson('/api/v2/contact-request', [])->assertStatus(422),
             $this->postJson('/api/v2/analytics-consent', [])->assertStatus(403),
             $this->get('/api/v2/subscription/confirm')->assertNotFound(),
-            $this->get('/api/v2/subscription/unsubscribe')->assertOk(),
+            $this->get('/api/v2/subscription/unsubscribe')->assertRedirect(),
+            $this->postJson('/api/v2/subscription/status', [])->assertStatus(422),
             $this->postJson('/api/v2/subscription/confirm', [])->assertStatus(422),
             $this->postJson('/api/v2/subscription/unsubscribe', [])->assertStatus(422),
         ];
