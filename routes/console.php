@@ -84,6 +84,48 @@ Artisan::command('fiontech:subscription-test {email} {--yes : Подтверди
     return $queued ? 0 : 1;
 })->purpose('Отправить тестовое подтверждение и после согласия одно тестовое новостное письмо');
 
+Artisan::command('fiontech:subscription-reset {email} {--yes : Удалить подписку, события согласия и доставки}', function () {
+    $email = trim($this->argument('email'));
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 254) {
+        $this->error('Укажите один корректный email.');
+
+        return 1;
+    }
+
+    $hash = Subscriptions::emailHash($email);
+
+    return DB::transaction(function () use ($hash) {
+        $query = DB::table('fiontech_subscriptions')->where('email_hash', $hash);
+        $subscription = $query->lockForUpdate()->first(['id', 'status']);
+        if (!$subscription) {
+            $this->info('Подписка отсутствует.');
+
+            return 0;
+        }
+        $events = DB::table('fiontech_subscription_events')->where('subscription_id', $subscription->id);
+        $deliveries = DB::table('fiontech_deliveries')->where('subscription_id', $subscription->id);
+        $rows = $deliveries->lockForUpdate()->get(['status', 'contact_id']);
+        $this->line("Статус: {$subscription->status}. Событий: {$events->count()}. Доставок: {$rows->count()}.");
+        if (!$this->option('yes')) {
+            $this->info('Только просмотр. Для удаления добавьте --yes.');
+
+            return 0;
+        }
+        if ($rows->contains(fn ($row) => 'processing' === $row->status || null !== $row->contact_id)) {
+            $this->error('Удаление остановлено: доставка обрабатывается или связана с заявкой.');
+
+            return 1;
+        }
+        // Foreign keys cascade only to the selected subscription's events and deliveries.
+        if (1 !== $query->where('id', $subscription->id)->delete() || $events->exists() || $deliveries->exists()) {
+            throw new RuntimeException('Не удалось проверить очистку подписки.');
+        }
+        $this->info('Подписка, события и доставки удалены.');
+
+        return 0;
+    });
+})->purpose('Очистить подписку одного тестового адреса. Без --yes только просмотр');
+
 Artisan::command('fiontech:unsubscribe', function () {
     $email = $this->secret('Email для отказа от рассылки');
     if (is_string($email) && filter_var($email, FILTER_VALIDATE_EMAIL)) {
