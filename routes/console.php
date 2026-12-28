@@ -1,5 +1,6 @@
 <?php
 
+use App\Services\Fiontech\ConsentDocuments;
 use App\Services\Fiontech\ContactIntake;
 use App\Services\Fiontech\Subscriptions;
 use Illuminate\Foundation\Inspiring;
@@ -17,7 +18,7 @@ Artisan::command('fiontech:deliver-pending', function () {
     $start = hrtime(true);
     $now = now();
     $failed = DB::table('fiontech_deliveries')->where('status', 'processing')
-        ->where('locked_until', '<=', $now)->where('attempts', '>=', 3)->update(['status' => 'failed'])
+        ->where('locked_until', '<=', $now)->where('attempts', '>=', 3)->update(['status' => 'failed', 'secret' => null])
     ;
     $due = DB::table('fiontech_deliveries')->where('attempts', '<', 3)->where('available_at', '<=', $now)
         ->orderBy('available_at')->orderBy('id')
@@ -62,6 +63,26 @@ Artisan::command('fiontech:scheduler-status', function () {
         'queued' => Queue::size(),
     ], JSON_THROW_ON_ERROR));
 });
+
+Artisan::command('fiontech:subscription-test {email} {--yes : Подтвердить отправку на свой тестовый адрес}', function () {
+    $email = trim($this->argument('email'));
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 254 || !ConsentDocuments::enabled('mail')
+        || !ConsentDocuments::enabled('subscription') || !$this->option('yes')) {
+        $this->error('Проверьте email, доступность подписки и почты. Для своего адреса укажите --yes.');
+
+        return 1;
+    }
+    $id = DB::transaction(fn () => app(Subscriptions::class)->request($email, true));
+    if (null === $id) {
+        $this->error('Для адреса уже есть активная или ожидающая подписка. Используйте другой тестовый адрес.');
+
+        return 1;
+    }
+    $queued = ContactIntake::dispatch($id);
+    $this->info("Доставка #{$id}. ".($queued ? 'Передано в очередь.' : 'Ожидает повторной обработки планировщиком.'));
+
+    return $queued ? 0 : 1;
+})->purpose('Отправить тестовое подтверждение и после согласия одно тестовое новостное письмо');
 
 Artisan::command('fiontech:unsubscribe', function () {
     $email = $this->secret('Email для отказа от рассылки');

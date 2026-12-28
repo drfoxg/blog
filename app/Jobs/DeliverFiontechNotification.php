@@ -42,7 +42,7 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
             if (!ConsentDocuments::enabled('telegram' === $row->kind ? 'telegram' : 'mail')) {
                 return null;
             }
-            if ('confirmation' === $row->kind && !ConsentDocuments::enabled('subscription')) {
+            if (in_array($row->kind, ['confirmation', 'test-confirmation', 'test-news'], true) && !ConsentDocuments::enabled('subscription')) {
                 return null;
             }
             DB::table('fiontech_deliveries')->where('id', $row->id)->update([
@@ -73,20 +73,42 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
                 $this->mail(config('fiontech.mail_to'), 'Новая заявка на сайте Fiontech', $text."\n".$data['message']);
             } else {
                 $subscription = DB::table('fiontech_subscriptions')->find($row->subscription_id);
-                if (!$subscription || 'pending' !== $subscription->status || $subscription->expires_at <= now()->toDateTimeString() || !$subscription->confirm_secret) {
+                if ('test-news' === $row->kind) {
+                    if (!$subscription || 'active' !== $subscription->status || !$row->secret
+                        || $subscription->advertising_version !== ConsentDocuments::version('advertising')
+                        || $subscription->mail_version !== ConsentDocuments::version('mail-data')) {
+                        $this->finish($claim, ['status' => 'cancelled']);
+
+                        return;
+                    }
+                    $token = Crypt::decryptString($row->secret);
+                    if (!hash_equals($subscription->unsubscribe_hash, hash('sha256', $token))) {
+                        $this->finish($claim, ['status' => 'cancelled']);
+
+                        return;
+                    }
+                    $url = $this->frontend().'/subscription/unsubscribe/#'.$token;
+                    $this->mail(
+                        Crypt::decryptString($subscription->email),
+                        'Fiontech: тестовое новостное письмо',
+                        "Вы подтвердили подписку на письма Fiontech. Это тестовое письмо для проверки доставки и отписки.\n\nОтписаться: ".$url
+                    );
+                } elseif (!$subscription || 'pending' !== $subscription->status || (null !== $subscription->expires_at && $subscription->expires_at <= now()->toDateTimeString()) || !$subscription->confirm_secret) {
                     $this->finish($claim, ['status' => 'cancelled']);
 
                     return;
+                } else {
+                    $token = Crypt::decryptString($subscription->confirm_secret);
+                    $site = $this->frontend();
+                    $url = $site.'/subscription/confirm/#'.$token;
+                    $this->mail(
+                        Crypt::decryptString($subscription->email),
+                        'Подтвердите подписку на письма Fiontech',
+                        null,
+                        ['site' => $site, 'url' => $url, 'email' => config('fiontech.mail_to'), 'year' => now()->year]
+                    );
+                    DB::table('fiontech_subscriptions')->where('id', $subscription->id)->where('confirm_hash', $subscription->confirm_hash)->update(['confirm_secret' => null]);
                 }
-                $origin = LinkOrigins::trusted(config('app.url'), 'https://blog.sulfurfun.ru');
-                if (null === $origin) {
-                    throw new \RuntimeException('Untrusted subscription link origin');
-                }
-                $token = Crypt::decryptString($subscription->confirm_secret);
-                $url = $origin.'/api/v2/subscription/confirm#'.$token;
-                $text = "На сайте Fiontech запросили подписку на рекламные письма для этого адреса. Чтобы ознакомиться с условиями и подтвердить подписку, откройте страницу по ссылке. Ссылка действует 24 часа.\n\nОткрыть условия подписки: ".$url."\n\nЕсли вы не запрашивали подписку, ничего делать не нужно. Без подтверждения рекламных писем не будет.";
-                $this->mail(Crypt::decryptString($subscription->email), 'Подтвердите подписку на письма Fiontech', $text);
-                DB::table('fiontech_subscriptions')->where('id', $subscription->id)->where('confirm_hash', $subscription->confirm_hash)->update(['confirm_secret' => null]);
             }
             $this->finish($claim, ['status' => 'sent', 'sent_at' => now()]);
         } catch (\Throwable) {
@@ -95,7 +117,13 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
         }
     }
 
-    private function mail(string $to, string $subject, string $body): void
+    private function frontend(): string
+    {
+        return LinkOrigins::trusted(config('app.frontend_url'), 'https://fiontech.ru')
+            ?? throw new \RuntimeException('Untrusted subscription link origin');
+    }
+
+    private function mail(string $to, string $subject, ?string $body, array $data = []): void
     {
         $from = config('fiontech.mail_from');
         $driver = config('mail.default');
@@ -105,7 +133,10 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
         if (ConsentDocuments::testMode() && 'smtp' === $driver && (!in_array(config('mail.mailers.smtp.host'), ['127.0.0.1', 'localhost'], true) || config('mail.mailers.smtp.url'))) {
             throw new \RuntimeException('Nonlocal test mail transport blocked');
         }
-        $sent = Mail::raw($body, fn ($message) => $message->from($from)->to($to)->subject($subject));
+        $address = fn ($message) => $message->from($from)->to($to)->subject($subject);
+        $sent = null === $body
+            ? Mail::send(['html' => 'mail.subscription', 'text' => 'mail.subscription-text'], $data, $address)
+            : Mail::raw($body, $address);
         if (null === $sent) {
             throw new \RuntimeException('Mail not accepted');
         }
@@ -113,6 +144,9 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
 
     private function finish(string $claim, array $data): void
     {
+        if ('pending' !== $data['status']) {
+            $data['secret'] = null;
+        }
         DB::table('fiontech_deliveries')->where('id', $this->deliveryId)->where('claim', $claim)->where('status', 'processing')->update($data + ['claim' => null, 'locked_until' => null]);
     }
 }

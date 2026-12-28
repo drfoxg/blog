@@ -69,10 +69,10 @@ class PrivacyController extends Controller
 
     public function confirm(Request $request, Subscriptions $subscriptions)
     {
-        $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D', 'version' => 'required|string|max:80']);
+        $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D', 'version' => 'required|string|max:80', 'mail_version' => 'nullable|string|max:80']);
 
         try {
-            $token = $subscriptions->confirm($data['token'], $data['version']);
+            $token = $subscriptions->confirm($data['token'], $data['version'], $data['mail_version'] ?? null);
 
             return response()->json(['accepted' => null !== $token, 'unsubscribe' => $token], null === $token ? 422 : 200)->header('Cache-Control', 'no-store');
         } catch (\Throwable) {
@@ -93,47 +93,44 @@ class PrivacyController extends Controller
         }
     }
 
-    public function confirmPage()
+    public function subscriptionStatus(Request $request, Subscriptions $subscriptions)
     {
-        if (!ConsentDocuments::enabled('subscription')) {
-            abort(404);
+        $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D', 'action' => 'required|in:confirm,unsubscribe']);
+        $record = $subscriptions->status($data['token'], $data['action']);
+        $status = $record?->status;
+        if (!$status) {
+            return response()->json(['status' => 'invalid'], 422);
+        }
+        $result = ['status' => $status];
+        if ('confirm' === $data['action'] && in_array($status, ['pending', 'unsubscribed'], true) && ConsentDocuments::enabled('subscription')) {
+            $result['mail_version'] = ConsentDocuments::version('mail-data');
+            $result['mail_sha256'] = hash('sha256', ConsentDocuments::text('mail-data'));
+            $result['renew'] = 'unsubscribed' === $status || $record->mail_version !== $result['mail_version'];
+            $result['version'] = ConsentDocuments::version('advertising');
+            $result['sha256'] = hash('sha256', ConsentDocuments::text('advertising'));
         }
 
-        return $this->page(ConsentDocuments::text('advertising'), 'confirm', 'Согласен получать рекламу', ConsentDocuments::version('advertising'));
+        return response()->json($result);
+    }
+
+    public function confirmPage()
+    {
+        abort_unless(ConsentDocuments::enabled('subscription'), 404);
+
+        return $this->legacyRedirect('confirm');
     }
 
     public function unsubscribePage()
     {
-        $document = '<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Отписаться от писем Fiontech</title></head><body><main><h1>Отказ от рекламных писем Fiontech</h1><p>Нажмите кнопку, чтобы прекратить рекламную рассылку.</p></main><footer><p>© 2024–'.date('Y').' Анатолий Борисов. Все права защищены.</p><p>г. Пенза, ул. Центральная 1В.</p><p>+7 (964) 871-96-53</p><a href="/#cookie-settings">Настройки cookie</a> · <a href="/privacy/">Политика обработки персональных данных</a></footer></body></html>';
-
-        return $this->page($document, 'unsubscribe', 'Отписаться', '');
+        return $this->legacyRedirect('unsubscribe');
     }
 
-    private function page(string $document, string $action, string $label, string $version)
+    private function legacyRedirect(string $action)
     {
-        $version = json_encode($version, JSON_HEX_TAG | JSON_THROW_ON_ERROR);
-        $script = <<<HTML
-            <style>#subscription-action{margin:24px auto;padding:16px;width:min(760px,100% - 40px);font:16px/1.5 Arial}#subscription-action button{padding:14px;border:0;border-radius:8px;background:#081e36;color:white;font:inherit}#subscription-action button:focus-visible{outline:3px solid #0076a0}#subscription-result{margin-top:12px}</style>
-            <section id="subscription-action"><button type="button" disabled>{$label}</button><p role="status" id="subscription-result"></p><a id="unsubscribe-link" hidden>Отписаться</a></section>
-            <script>
-            const token=location.hash.slice(1),button=document.querySelector('#subscription-action button'),result=document.querySelector('#subscription-result');
-            if (/^[a-f0-9]{64}$/.test(token)) { button.disabled=false; history.replaceState(null,'',location.pathname); }
-            else result.textContent='Ссылка недействительна или устарела. Подписка не оформлена.';
-            button.onclick=async()=>{button.disabled=true;try{const r=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({token,version:{$version}}),credentials:'omit'});const d=await r.json();if(r.ok&&d.accepted){result.textContent='{$action}'==='confirm'?'Подписка подтверждена. Отписаться можно в каждом письме.':'Вы отписались от рекламных писем Fiontech';if(d.unsubscribe){const link=document.querySelector('#unsubscribe-link');link.href='unsubscribe#'+d.unsubscribe;link.hidden=false;}}else{result.textContent='Ссылка недействительна или устарела. Подписка не оформлена.';if(r.status>=500)button.disabled=false;}}catch{result.textContent='Не удалось подтвердить действие. Повторите попытку.';button.disabled=false;}};
-            </script>
-            HTML;
-        // Rewrite only anchor href attributes. Preserve the document's encoded path,
-        // query and fragment, and leave actual Laravel actions relative.
-        $base = LinkOrigins::trusted(config('app.frontend_url'), 'https://fiontech.ru') ?? 'https://fiontech.ru';
-        $pattern = <<<'REGEX'
-            ~(<a\b(?:[^<>"']|"[^"]*"|'[^']*')*?\s+href\s*=\s*)(["'])(/(?!/)(?:(?!\2).)*?)\2~is
-            REGEX;
-        $document = preg_replace_callback($pattern, static function (array $match) use ($base) {
-            return $match[1].$match[2].$base.$match[3].$match[2];
-        }, $document);
-        // Insert the action after the full text, before its footer.
-        $document = str_replace('</main>', $script.'</main>', $document);
+        $origin = LinkOrigins::trusted(config('app.frontend_url'), 'https://fiontech.ru') ?? 'https://fiontech.ru';
 
-        return response($document)->header('Content-Type', 'text/html; charset=UTF-8')->header('Referrer-Policy', 'no-referrer')->header('Cache-Control', 'no-store')->header('X-Robots-Tag', 'noindex, nofollow');
+        return redirect()->away($origin.'/subscription/'.$action.'/')->header('Referrer-Policy', 'no-referrer')
+            ->header('X-Robots-Tag', 'noindex, nofollow')
+        ;
     }
 }

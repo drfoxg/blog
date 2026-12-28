@@ -13,7 +13,7 @@ return [
     'mail_from' => env('FIONTECH_MAIL_FROM', env('MAIL_FROM_ADDRESS')),
     'versions' => [
         'contact' => env('FIONTECH_CONTACT_VERSION', '2026-12-21-r3'),
-        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', '2026-12-21-r3'),
+        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', '2026-12-28-r4'),
         'advertising' => env('FIONTECH_ADVERTISING_VERSION', '2026-12-21-r3'),
         'analytics' => env('FIONTECH_ANALYTICS_VERSION', '2026-12-21-r3'),
     ],
