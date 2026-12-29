@@ -113,7 +113,7 @@ class PrivacyController extends Controller
             return response()->noContent(400);
         }
 
-        return response()->noContent($subscriptions->unsubscribe($matches[1]) ? 204 : 404);
+        return response()->noContent($subscriptions->unsubscribe($matches[1], source: 'one-click') ? 204 : 404);
     }
 
     public function subscriptionStatus(Request $request, Subscriptions $subscriptions)

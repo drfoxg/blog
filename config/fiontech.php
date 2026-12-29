@@ -11,10 +11,11 @@ return [
     'test_mode' => env('FIONTECH_TEST_MODE', false),
     'mail_to' => env('FIONTECH_MAIL_TO', 'fiontech.ru@yandex.ru'),
     'mail_from' => env('FIONTECH_MAIL_FROM', env('MAIL_FROM_ADDRESS')),
+    'subscription_legal_basis' => require resource_path('fiontech/subscription-legal-basis.php'),
     'versions' => [
         'contact' => env('FIONTECH_CONTACT_VERSION', '2026-12-21-r3'),
-        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', '2026-12-28-r4'),
-        'advertising' => env('FIONTECH_ADVERTISING_VERSION', '2026-12-21-r3'),
+        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', 'mail-data-r5'),
+        'advertising' => env('FIONTECH_ADVERTISING_VERSION', 'advertising-r4'),
         'analytics' => env('FIONTECH_ANALYTICS_VERSION', '2026-12-21-r3'),
     ],
 ];

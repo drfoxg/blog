@@ -14,6 +14,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -57,6 +58,10 @@ class ContactPrivacyTest extends TestCase
         (require database_path('migrations/2026_12_20_000000_create_fiontech_contact_tables.php'))->up();
         (require database_path('migrations/2026_12_28_000000_add_fiontech_delivery_secret.php'))->up();
         (require database_path('migrations/2026_12_28_010000_create_fiontech_news_cursor.php'))->up();
+        (require database_path('migrations/2026_12_29_000000_archive_subscription_legal_basis.php'))->up();
+        (require database_path('migrations/2026_12_29_010000_create_fiontech_erasure_cases.php'))->up();
+        $this->registerTestBasis('mail-data');
+        $this->registerTestBasis('advertising');
         Http::preventStrayRequests();
         Queue::fake();
     }
@@ -68,6 +73,60 @@ class ContactPrivacyTest extends TestCase
         }
         rmdir($this->documentDirectory);
         parent::tearDown();
+    }
+
+    public function testFullWithdrawalRemovesOnlyRequestedDataAndRequiresExternalVerification(): void
+    {
+        $disk = Storage::fake('local');
+        $email = 'synthetic@example.test';
+        $payload = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
+        $this->postJson('/api/v2/contact-request', $payload)->assertStatus(202);
+        $this->postJson('/api/v2/contact-request', array_replace($payload, ['email' => 'other@example.test', 'request_key' => (string) Str::uuid()]))->assertStatus(202);
+        $this->artisan('fiontech:consent-export', ['email' => $email])->assertSuccessful();
+        $this->artisan('fiontech:consent-export other@example.test')->assertSuccessful();
+        $this->artisan('fiontech:erase', ['email' => $email])->assertSuccessful();
+        self::assertSame(2, DB::table('fiontech_contacts')->count());
+        $args = ['email' => $email, '--apply' => true, '--received-at' => now('UTC')->toDateTimeString()];
+        $this->artisan('fiontech:erase', $args)->assertSuccessful();
+        $this->artisan('fiontech:erase', $args)->assertSuccessful();
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+        self::assertSame('other@example.test', Crypt::decryptString(DB::table('fiontech_subscriptions')->value('email')));
+        self::assertSame(1, DB::table('fiontech_subscription_events')->count());
+        self::assertSame(3, DB::table('fiontech_deliveries')->count());
+        $folders = $disk->directories('consent-exports');
+        self::assertCount(1, $folders);
+        self::assertSame('other@example.test', json_decode($disk->get($folders[0].'/metadata.json'), true)['email']);
+        $case = DB::table('fiontech_erasure_cases')->sole();
+        $this->artisan('fiontech:erase', ['--close' => $case->id])->assertFailed();
+        $this->artisan('fiontech:erase', ['--close' => $case->id, '--external-verified' => true])->assertSuccessful();
+        $this->travel(31)->days();
+        self::assertNull(DB::table('fiontech_erasure_cases')->value('subject_hash'));
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+    }
+
+    public function testExportUsesHistoricalDocumentsAndOnlyRequestedSubscriber(): void
+    {
+        $disk = Storage::fake('local');
+        $subs = app(Subscriptions::class);
+        DB::transaction(fn () => $subs->request('first@example.test', true));
+        $record = DB::table('fiontech_subscriptions')->first();
+        $subs->confirm(Crypt::decryptString($record->confirm_secret), ConsentDocuments::version('advertising'));
+        DB::transaction(fn () => $subs->request('other@example.test'));
+        $original = ConsentDocuments::text('mail-data');
+        file_put_contents($this->documentDirectory.'/mail-data-consent.html', 'changed on disk');
+        $this->artisan('fiontech:consent-export FIRST@example.test --history')->assertSuccessful();
+        self::assertSame([], $disk->allFiles());
+        $this->artisan('fiontech:consent-export FIRST@example.test')->assertSuccessful();
+        $folders = $disk->directories('consent-exports');
+        self::assertCount(1, $folders);
+        $meta = json_decode($disk->get($folders[0].'/metadata.json'), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame('first@example.test', $meta['email']);
+        self::assertSame(['artisan-test', 'confirmation-page'], array_column($meta['events'], 'source'));
+        self::assertCount(2, $meta['documents']);
+        self::assertSame($original, $disk->get($folders[0].'/'.$meta['documents'][0]['file']));
+        self::assertSame([['law' => 'test']], $meta['documents'][0]['laws']);
+        $this->artisan('fiontech:consent-export absent@example.test')->assertFailed();
+        self::assertCount(1, $disk->directories('consent-exports'));
     }
 
     public function testConsentIsRequiredAndIdempotencyIsEnforced(): void
@@ -280,6 +339,7 @@ class ContactPrivacyTest extends TestCase
         $this->postJson('/api/v2/contact-request', $this->payload())->assertStatus(202);
         self::assertSame($before, (array) DB::table('fiontech_subscriptions')->first());
         config(['fiontech.versions.mail-data' => 'next-version']);
+        $this->registerTestBasis('mail-data');
         $this->postJson('/api/v2/contact-request', array_replace($data, ['request_key' => (string) Str::uuid(), 'mail_data_consent_version' => 'next-version']))->assertStatus(202);
         self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
         $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
@@ -312,6 +372,7 @@ class ContactPrivacyTest extends TestCase
             </main></body></html>
             HTML;
         file_put_contents($this->documentDirectory.'/advertising-consent.html', $document);
+        $this->registerTestBasis('advertising');
         $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
         $this->withHeaders(['Host' => 'visitor.example.test', 'X-Forwarded-Host' => 'visitor.example.test', 'Referer' => 'https://visitor.example.test/'])
             ->postJson('/api/v2/contact-request', $data)->assertStatus(202)
@@ -392,6 +453,7 @@ class ContactPrivacyTest extends TestCase
     {
         config(['app.frontend_url' => 'https://blog.sulfurfun.ru']);
         file_put_contents($this->documentDirectory.'/advertising-consent.html', '<html><main><a href="/privacy/">Policy</a></main></html>');
+        $this->registerTestBasis('advertising');
         $this->get('/api/v2/subscription/confirm')->assertRedirect('https://fiontech.ru/subscription/confirm/');
         $this->get('/api/v2/subscription/unsubscribe')->assertRedirect('https://fiontech.ru/subscription/unsubscribe/');
     }
@@ -605,6 +667,14 @@ class ContactPrivacyTest extends TestCase
         self::assertNull($news->secret);
         (new DeliverFiontechNotification($news->id))->handle();
         self::assertCount(0, Mail::mailer()->getSymfonyTransport()->messages());
+    }
+
+    private function registerTestBasis(string $purpose): void
+    {
+        $version = ConsentDocuments::version($purpose);
+        config(["fiontech.subscription_legal_basis.{$purpose}.{$version}" => [
+            'sha256_lf' => hash('sha256', ConsentDocuments::text($purpose)), 'laws' => [['law' => 'test']],
+        ]]);
     }
 
     private function payload(array $overrides = []): array

@@ -52,7 +52,15 @@ class ConsentDocuments
         $version = self::version($purpose);
         $text = self::text($purpose);
         $hash = hash('sha256', $text);
-        DB::table('fiontech_consent_documents')->insertOrIgnore([
+        $metadata = [];
+        if (in_array($purpose, ['mail-data', 'advertising'], true)) {
+            $entry = config('fiontech.subscription_legal_basis')[$purpose][$version] ?? null;
+            if (!$entry || hash('sha256', str_replace("\r\n", "\n", $text)) !== $entry['sha256_lf']) {
+                throw new \RuntimeException('Subscription document requires a reviewed legal basis');
+            }
+            $metadata['legal_basis'] = json_encode($entry['laws'], JSON_THROW_ON_ERROR);
+        }
+        DB::table('fiontech_consent_documents')->insertOrIgnore($metadata + [
             'purpose' => $purpose, 'version' => $version, 'sha256' => $hash, 'document' => $text,
         ]);
         $stored = DB::table('fiontech_consent_documents')->where('purpose', $purpose)->where('version', $version)->value('sha256');

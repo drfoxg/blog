@@ -43,7 +43,7 @@ class Subscriptions
             'expires_at' => null, 'advertising_version' => null, 'advertising_consented_at' => null,
             'revoked_at' => null, 'unsubscribe_hash' => null, 'test_unsubscribe_hash' => null, 'updated_at' => $now,
         ]);
-        $this->recordEvent($record->id, 'mail-data', $version, 'accept');
+        $this->recordEvent($record->id, 'mail-data', $version, 'accept', $test ? 'artisan-test' : 'contact-form');
 
         return DB::table('fiontech_deliveries')->insertGetId(['kind' => $test ? 'test-confirmation' : 'confirmation', 'subscription_id' => $record->id, 'available_at' => $now]);
     }
@@ -73,7 +73,7 @@ class Subscriptions
                 return null;
             }
             if ($renew) {
-                $this->recordEvent($record->id, 'mail-data', ConsentDocuments::archive('mail-data'), 'accept');
+                $this->recordEvent($record->id, 'mail-data', ConsentDocuments::archive('mail-data'), 'accept', 'confirmation-page');
             }
             ConsentDocuments::archive('advertising');
             $unsubscribe = bin2hex(random_bytes(32));
@@ -84,7 +84,7 @@ class Subscriptions
                 'unsubscribe_hash' => hash('sha256', $unsubscribe), 'test_unsubscribe_hash' => null, 'updated_at' => now(),
             ]);
             DB::table('fiontech_deliveries')->where('subscription_id', $record->id)->whereIn('status', ['pending', 'processing'])->update(['status' => 'cancelled', 'secret' => null]);
-            $this->recordEvent($record->id, 'advertising', $version, 'accept');
+            $this->recordEvent($record->id, 'advertising', $version, 'accept', 'confirmation-page');
 
             if ($this->isTestSubscription($record->id)) {
                 NewsDigest::enqueue($record->id, $unsubscribe);
@@ -114,9 +114,9 @@ class Subscriptions
         });
     }
 
-    public function unsubscribe(string $value, bool $byEmail = false): bool
+    public function unsubscribe(string $value, bool $byEmail = false, string $source = 'unsubscribe-page'): bool
     {
-        return DB::transaction(function () use ($value, $byEmail) {
+        return DB::transaction(function () use ($value, $byEmail, $source) {
             $query = $byEmail ? DB::table('fiontech_subscriptions')->where('email_hash', self::emailHash($value)) : $this->unsubscribeQuery($value);
             $record = $query->lockForUpdate()->first();
             if (!$record) {
@@ -127,7 +127,7 @@ class Subscriptions
                     'status' => 'unsubscribed', 'revoked_at' => now(), 'confirm_hash' => 'active' === $record->status ? $record->confirm_hash : null, 'confirm_secret' => null, 'expires_at' => null, 'updated_at' => now(),
                 ]);
                 DB::table('fiontech_deliveries')->where('subscription_id', $record->id)->whereIn('status', ['pending', 'processing'])->update(['status' => 'cancelled', 'secret' => null]);
-                $this->recordEvent($record->id, 'subscription', null, 'revoke');
+                $this->recordEvent($record->id, 'subscription', null, 'revoke', $byEmail ? 'artisan' : $source);
             }
 
             return true;
@@ -154,10 +154,10 @@ class Subscriptions
         return null !== $record->expires_at && $record->expires_at <= now()->toDateTimeString();
     }
 
-    private function recordEvent(int $id, string $purpose, ?string $version, string $action): void
+    private function recordEvent(int $id, string $purpose, ?string $version, string $action, string $source): void
     {
         DB::table('fiontech_subscription_events')->insert([
-            'subscription_id' => $id, 'purpose' => $purpose, 'version' => $version, 'action' => $action, 'occurred_at' => now(),
+            'subscription_id' => $id, 'purpose' => $purpose, 'version' => $version, 'action' => $action, 'source' => $source, 'occurred_at' => now(),
         ]);
     }
 }
