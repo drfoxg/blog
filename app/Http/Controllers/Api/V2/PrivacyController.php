@@ -69,12 +69,25 @@ class PrivacyController extends Controller
         }
     }
 
-    public function confirm(Request $request, Subscriptions $subscriptions)
+    public function renew(Request $request, Subscriptions $subscriptions)
     {
-        $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D', 'version' => 'required|string|max:80', 'mail_version' => 'nullable|string|max:80']);
+        $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D', 'mail_version' => 'required|string|max:80']);
 
         try {
-            $token = $subscriptions->confirm($data['token'], $data['version'], $data['mail_version'] ?? null);
+            $accepted = $subscriptions->renew($data['token'], $data['mail_version']);
+
+            return response()->json(['accepted' => $accepted], $accepted ? 200 : 422);
+        } catch (\Throwable) {
+            return response()->json(['accepted' => false], 503);
+        }
+    }
+
+    public function confirm(Request $request, Subscriptions $subscriptions)
+    {
+        $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D', 'version' => 'required|string|max:80', 'renewal' => 'nullable|regex:/^[a-f0-9]{64}$/D']);
+
+        try {
+            $token = $subscriptions->confirm($data['token'], $data['version'], $data['renewal'] ?? null);
 
             return response()->json(['accepted' => null !== $token, 'unsubscribe' => $token], null === $token ? 422 : 200)->header('Cache-Control', 'no-store');
         } catch (\Throwable) {
@@ -87,9 +100,9 @@ class PrivacyController extends Controller
         $data = $request->validate(['token' => 'required|regex:/^[a-f0-9]{64}$/D']);
 
         try {
-            $accepted = $subscriptions->unsubscribe($data['token']);
+            $changed = $subscriptions->revoke($data['token']);
 
-            return response()->json(['accepted' => $accepted], $accepted ? 200 : 422)->header('Cache-Control', 'no-store');
+            return response()->json(['accepted' => null !== $changed, 'changed' => true === $changed], null === $changed ? 422 : 200)->header('Cache-Control', 'no-store');
         } catch (\Throwable) {
             return response()->json(['accepted' => false], 503);
         }
@@ -125,12 +138,17 @@ class PrivacyController extends Controller
             return response()->json(['status' => 'invalid'], 422);
         }
         $result = ['status' => $status];
-        if ('confirm' === $data['action'] && in_array($status, ['pending', 'unsubscribed'], true) && ConsentDocuments::enabled('subscription')) {
+        if ('unsubscribe' === $data['action'] && ('expired' === $status || ('unsubscribed' === $status && $record->mail_renewal))) {
+            $result['status'] = 'pending';
+        }
+        if ('confirm' === $data['action'] && ($step = $subscriptions->confirmationStep($record))) {
+            $result['step'] = $step;
             $result['mail_version'] = ConsentDocuments::version('mail-data');
-            $result['mail_sha256'] = hash('sha256', ConsentDocuments::text('mail-data'));
-            $result['renew'] = 'unsubscribed' === $status || $record->mail_version !== $result['mail_version'];
             $result['version'] = ConsentDocuments::version('advertising');
-            $result['sha256'] = hash('sha256', ConsentDocuments::text('advertising'));
+            if ('advertising' === $step) {
+                $result['renewal'] = $subscriptions->renewalProof($record);
+                $result['sha256'] = hash('sha256', ConsentDocuments::text('advertising'));
+            }
         }
 
         return response()->json($result);

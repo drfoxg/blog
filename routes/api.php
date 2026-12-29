@@ -36,6 +36,7 @@ Route::prefix('v2')->group(function () {
     Route::post('/subscription/one-click', [PrivacyController::class, 'oneClick'])->middleware('throttle:60,1,fiontech-one-click')->name('fiontech.one-click');
     Route::post('/subscription/status', [PrivacyController::class, 'subscriptionStatus'])->middleware('throttle:30,1,fiontech-subscription-status')->name('fiontech.status');
     Route::get('/subscription/confirm', [PrivacyController::class, 'confirmPage'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm-page');
+    Route::post('/subscription/renew', [PrivacyController::class, 'renew'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.renew');
     Route::post('/subscription/confirm', [PrivacyController::class, 'confirm'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm');
     Route::get('/subscription/unsubscribe', [PrivacyController::class, 'unsubscribePage'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.unsubscribe-page');
     Route::post('/subscription/unsubscribe', [PrivacyController::class, 'unsubscribe'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.unsubscribe');
