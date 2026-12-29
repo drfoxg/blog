@@ -60,6 +60,7 @@ class ContactPrivacyTest extends TestCase
         (require database_path('migrations/2026_12_28_010000_create_fiontech_news_cursor.php'))->up();
         (require database_path('migrations/2026_12_29_000000_archive_subscription_legal_basis.php'))->up();
         (require database_path('migrations/2026_12_29_010000_create_fiontech_erasure_cases.php'))->up();
+        (require database_path('migrations/2026_12_30_000000_preserve_fiontech_unsubscribe_links.php'))->up();
         $this->registerTestBasis('mail-data');
         $this->registerTestBasis('advertising');
         Http::preventStrayRequests();
@@ -329,7 +330,7 @@ class ContactPrivacyTest extends TestCase
         Http::assertSentCount(2);
     }
 
-    public function testActiveSubscriptionIsUntouchedWithoutOptInAndNewVersionRequiresConfirmation(): void
+    public function testActiveSubscriptionIsUntouchedByContactAndDocumentRevision(): void
     {
         $data = $this->payload(['mail_data_consent' => true, 'mail_data_consent_version' => ConsentDocuments::version('mail-data')]);
         $this->postJson('/api/v2/contact-request', $data)->assertStatus(202);
@@ -341,7 +342,7 @@ class ContactPrivacyTest extends TestCase
         config(['fiontech.versions.mail-data' => 'next-version']);
         $this->registerTestBasis('mail-data');
         $this->postJson('/api/v2/contact-request', array_replace($data, ['request_key' => (string) Str::uuid(), 'mail_data_consent_version' => 'next-version']))->assertStatus(202);
-        self::assertSame('pending', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertSame($before, (array) DB::table('fiontech_subscriptions')->first());
         $this->postJson('/api/v2/subscription/confirm', ['token' => $token, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
     }
 
@@ -516,11 +517,17 @@ class ContactPrivacyTest extends TestCase
         $this->postJson('/api/v2/subscription/status', $status)->assertOk()->assertJson(['status' => 'unsubscribed']);
         $this->postJson('/api/v2/subscription/confirm', $confirm)->assertStatus(422);
         self::assertSame(3, DB::table('fiontech_subscription_events')->count());
-        $this->postJson('/api/v2/subscription/status', $status)->assertOk()->assertJson(['renew' => true]);
-        $this->postJson('/api/v2/subscription/confirm', $confirm + ['mail_version' => 'old'])->assertStatus(422);
-        $new = $this->postJson('/api/v2/subscription/confirm', $confirm + ['mail_version' => ConsentDocuments::version('mail-data')])->assertOk()->json('unsubscribe');
+        $this->postJson('/api/v2/subscription/status', $status)->assertOk()->assertJson(['step' => 'permission']);
+        $this->postJson('/api/v2/subscription/renew', ['token' => $token, 'mail_version' => 'old'])->assertStatus(422);
+        $renew = ['token' => $token, 'mail_version' => ConsentDocuments::version('mail-data')];
+        $this->postJson('/api/v2/subscription/renew', $renew)->assertOk();
+        $this->postJson('/api/v2/subscription/renew', $renew)->assertOk();
+        self::assertSame(4, DB::table('fiontech_subscription_events')->count());
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+        $this->postJson('/api/v2/subscription/confirm', $confirm)->assertStatus(422);
+        $proof = $this->postJson('/api/v2/subscription/status', $status)->assertOk()->assertJson(['step' => 'advertising'])->json('renewal');
+        $new = $this->postJson('/api/v2/subscription/confirm', $confirm + ['renewal' => $proof])->assertOk()->json('unsubscribe');
         self::assertNotSame($unsubscribe, $new);
-        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $unsubscribe])->assertStatus(422);
         $this->postJson('/api/v2/subscription/status', $status)->assertOk()->assertExactJson(['status' => 'active']);
         self::assertSame(5, DB::table('fiontech_subscription_events')->count());
         Queue::assertPushed(DeliverFiontechNotification::class, 3);
@@ -610,9 +617,13 @@ class ContactPrivacyTest extends TestCase
         $this->post($path, $payload, ['Content-Type' => 'multipart/form-data; boundary=test'])->assertNoContent();
         self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
         self::assertSame(1, DB::table('fiontech_subscription_events')->where('action', 'revoke')->count());
-        app(Subscriptions::class)->confirm($token, ConsentDocuments::version('advertising'), ConsentDocuments::version('mail-data'));
-        $this->post($path, $payload)->assertNotFound();
-        self::assertSame('active', DB::table('fiontech_subscriptions')->value('status'));
+        $subscriptions = app(Subscriptions::class);
+        self::assertTrue($subscriptions->renew($token, ConsentDocuments::version('mail-data')));
+        $proof = $subscriptions->renewalProof($subscriptions->status($token, 'confirm'));
+        self::assertNotNull($subscriptions->confirm($token, ConsentDocuments::version('advertising'), $proof));
+        $this->post($path, $payload)->assertNoContent();
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+        self::assertSame(2, DB::table('fiontech_subscription_events')->where('action', 'revoke')->count());
     }
 
     public function testSubscriptionResetIsScopedAndRequiresExplicitDeletion(): void
@@ -667,6 +678,101 @@ class ContactPrivacyTest extends TestCase
         self::assertNull($news->secret);
         (new DeliverFiontechNotification($news->id))->handle();
         self::assertCount(0, Mail::mailer()->getSymfonyTransport()->messages());
+    }
+
+    public function testOldNewsletterLinkCanCancelTheNextSubscription(): void
+    {
+        config(['app.url' => 'https://blog.sulfurfun.ru']);
+        $args = ['email' => 'synthetic@example.test', '--yes' => true];
+        $this->artisan('fiontech:subscription-test', $args)->assertExitCode(0);
+        $this->issueNewsletter();
+        $link = $this->newsletterToken();
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $link])->assertOk();
+        $this->travel(6)->minutes();
+        $this->artisan('fiontech:subscription-test', $args)->assertExitCode(0);
+        $this->issueNewsletter();
+        self::assertNotSame($link, $this->newsletterToken());
+        $this->postJson('/api/v2/subscription/status', ['action' => 'unsubscribe', 'token' => $link])
+            ->assertOk()->assertJson(['status' => 'active'])
+        ;
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $link])->assertOk();
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->value('status'));
+    }
+
+    public function testOlderManualNewsletterCancelsPendingInvitationWithoutTouchingAnotherAddress(): void
+    {
+        config(['app.url' => 'https://blog.sulfurfun.ru']);
+        $email = 'synthetic@example.test';
+        $args = ['email' => $email, '--yes' => true];
+        $this->artisan('fiontech:subscription-test', $args)->assertExitCode(0);
+        $confirmation = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $this->issueNewsletter();
+        $first = $this->newsletterToken();
+        $this->artisan('fiontech:news-test', $args)->assertExitCode(0);
+        (new DeliverFiontechNotification(DB::table('fiontech_deliveries')->latest('id')->value('id')))->handle();
+        $second = $this->newsletterToken();
+        self::assertNotSame($first, $second);
+
+        // A simulated upgrade with links that were issued before the migration.
+        $migration = require database_path('migrations/2026_12_30_000000_preserve_fiontech_unsubscribe_links.php');
+        $migration->down();
+        $migration->up();
+        self::assertSame(2, DB::table('fiontech_unsubscribe_links')->count());
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $confirmation])->assertStatus(422);
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $second, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
+
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $first])->assertOk();
+        $this->travel(6)->minutes();
+        $this->artisan('fiontech:subscription-test', $args)->assertExitCode(0);
+        $this->artisan('fiontech:subscription-test', ['email' => 'other@example.test', '--yes' => true])->assertExitCode(0);
+        $target = DB::table('fiontech_subscriptions')->where('email_hash', Subscriptions::emailHash($email));
+        $newConfirmation = Crypt::decryptString($target->value('confirm_secret'));
+        $this->get('/api/v2/subscription/unsubscribe')->assertRedirect();
+        $this->postJson('/api/v2/subscription/status', ['action' => 'unsubscribe', 'token' => $second])->assertOk()->assertJson(['status' => 'pending']);
+        self::assertSame('pending', $target->value('status'));
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $second])->assertOk()->assertJson(['changed' => true]);
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $second])->assertOk()->assertJson(['changed' => false]);
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $newConfirmation, 'version' => ConsentDocuments::version('advertising')])->assertStatus(422);
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->where('email_hash', Subscriptions::emailHash('other@example.test'))->value('status'));
+        self::assertSame(2, DB::table('fiontech_subscription_events')->where('action', 'revoke')->count());
+        $this->artisan('fiontech:subscription-reset', $args)->assertExitCode(0);
+        self::assertSame(0, DB::table('fiontech_unsubscribe_links')->count());
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $second])->assertStatus(422);
+    }
+
+    public function testEarlierUnsubscribeLinkCancelsNewPermissionAndInvalidatesItsProof(): void
+    {
+        $subscriptions = app(Subscriptions::class);
+        DB::transaction(fn () => $subscriptions->request('synthetic@example.test'));
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $version = ConsentDocuments::version('advertising');
+        $oldLink = $subscriptions->confirm($token, $version);
+        self::assertTrue($subscriptions->unsubscribe($oldLink));
+        $mailVersion = ConsentDocuments::version('mail-data');
+        self::assertTrue($subscriptions->renew($token, $mailVersion));
+        $staleProof = $subscriptions->renewalProof($subscriptions->status($token, 'confirm'));
+        self::assertTrue($subscriptions->unsubscribe($oldLink));
+        self::assertTrue($subscriptions->renew($token, $mailVersion));
+        self::assertNull($subscriptions->confirm($token, $version, $staleProof));
+        $proof = $subscriptions->renewalProof($subscriptions->status($token, 'confirm'));
+        self::assertNotNull($subscriptions->confirm($token, $version, $proof));
+        self::assertNull($subscriptions->confirm($token, $version, $proof));
+    }
+
+    private function issueNewsletter(): void
+    {
+        $confirmation = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $this->postJson('/api/v2/subscription/confirm', ['token' => $confirmation, 'version' => ConsentDocuments::version('advertising')])->assertOk();
+        $id = DB::table('fiontech_deliveries')->where('kind', 'test-news')->latest('id')->value('id');
+        (new DeliverFiontechNotification($id))->handle();
+    }
+
+    private function newsletterToken(): string
+    {
+        $mail = Mail::mailer()->getSymfonyTransport()->messages()->last()->getOriginalMessage();
+        self::assertSame(1, preg_match('~subscription/unsubscribe/#([a-f0-9]{64})~', $mail->getTextBody(), $match));
+
+        return $match[1];
     }
 
     private function registerTestBasis(string $purpose): void

@@ -73,61 +73,76 @@ class DeliverFiontechNotification implements ShouldQueue, ShouldBeUnique
                 }
                 $this->mail(config('fiontech.mail_to'), 'Новая заявка на сайте Fiontech', $text."\n".$data['message']);
             } else {
-                $subscription = DB::table('fiontech_subscriptions')->find($row->subscription_id);
                 if ('test-news' === $row->kind) {
-                    if (!$subscription || 'active' !== $subscription->status || !$row->secret
-                        || $subscription->advertising_version !== ConsentDocuments::version('advertising')
-                        || $subscription->mail_version !== ConsentDocuments::version('mail-data')) {
-                        $this->finish($claim, ['status' => 'cancelled']);
+                    $this->sendNewsletter($row, $claim);
 
-                        return;
-                    }
-                    $payload = Crypt::decryptString($row->secret);
-                    // A delivery queued before this release contains only the old token.
-                    $news = str_starts_with($payload, '{') ? json_decode($payload, true, 512, JSON_THROW_ON_ERROR) : ['token' => $payload, 'item' => NewsDigest::items()[0]];
-                    $token = $news['token'];
-                    $hash = hash('sha256', $token);
-                    if (!hash_equals($subscription->unsubscribe_hash, $hash) && !hash_equals($subscription->test_unsubscribe_hash ?? '', $hash)) {
-                        $this->finish($claim, ['status' => 'cancelled']);
-
-                        return;
-                    }
-                    $site = $this->frontend();
-                    $url = $site.'/subscription/unsubscribe/#'.$token;
-                    $backend = LinkOrigins::trusted(config('app.url'), 'https://blog.sulfurfun.ru')
-                        ?? throw new \RuntimeException('Untrusted unsubscribe origin');
-                    $ticket = Crypt::encryptString('unsubscribe:'.$token);
-                    $oneClick = $backend.'/api/v2/subscription/one-click?ticket='.rawurlencode($ticket);
-                    $recipient = Crypt::decryptString($subscription->email);
-                    $this->mail(
-                        $recipient,
-                        'Новость из мира AI: '.$news['item']['title'].' | Fiontech',
-                        null,
-                        ['site' => $site, 'url' => $url, 'email' => config('fiontech.mail_to'), 'year' => now()->year, 'recipient' => $recipient, 'item' => $news['item']],
-                        oneClick: $oneClick
-                    );
-                } elseif (!$subscription || 'pending' !== $subscription->status || (null !== $subscription->expires_at && $subscription->expires_at <= now()->toDateTimeString()) || !$subscription->confirm_secret) {
+                    return;
+                }
+                $subscription = DB::table('fiontech_subscriptions')->find($row->subscription_id);
+                if (!$subscription || 'pending' !== $subscription->status || (null !== $subscription->expires_at && $subscription->expires_at <= now()->toDateTimeString()) || !$subscription->confirm_secret) {
                     $this->finish($claim, ['status' => 'cancelled']);
 
                     return;
-                } else {
-                    $token = Crypt::decryptString($subscription->confirm_secret);
-                    $site = $this->frontend();
-                    $url = $site.'/subscription/confirm/#'.$token;
-                    $this->mail(
-                        Crypt::decryptString($subscription->email),
-                        'Подтвердите подписку на письма Fiontech',
-                        null,
-                        ['site' => $site, 'url' => $url, 'email' => config('fiontech.mail_to'), 'year' => now()->year]
-                    );
-                    DB::table('fiontech_subscriptions')->where('id', $subscription->id)->where('confirm_hash', $subscription->confirm_hash)->update(['confirm_secret' => null]);
                 }
+                $token = Crypt::decryptString($subscription->confirm_secret);
+                $site = $this->frontend();
+                $url = $site.'/subscription/confirm/#'.$token;
+                $this->mail(
+                    Crypt::decryptString($subscription->email),
+                    'Подтвердите подписку на письма Fiontech',
+                    null,
+                    ['site' => $site, 'url' => $url, 'email' => config('fiontech.mail_to'), 'year' => now()->year]
+                );
+                DB::table('fiontech_subscriptions')->where('id', $subscription->id)->where('confirm_hash', $subscription->confirm_hash)->update(['confirm_secret' => null]);
             }
             $this->finish($claim, ['status' => 'sent', 'sent_at' => now()]);
         } catch (\Throwable) {
             $this->finish($claim, ['status' => $row->attempts + 1 >= 3 ? 'failed' : 'pending', 'available_at' => now()->addMinutes(5 * ($row->attempts + 1))]);
             Log::warning('Fiontech notification delivery failed');
         }
+    }
+
+    private function sendNewsletter(object $row, string $claim): void
+    {
+        // Serialize delivery with withdrawal and re-subscription for this address.
+        DB::transaction(function () use ($row, $claim) {
+            $subscription = DB::table('fiontech_subscriptions')->where('id', $row->subscription_id)->lockForUpdate()->first();
+            $row = DB::table('fiontech_deliveries')->where('id', $row->id)->where('claim', $claim)->where('status', 'processing')->lockForUpdate()->first();
+            if (!$row) {
+                return;
+            }
+            if (!$subscription || 'active' !== $subscription->status || !$row->secret
+                || !$subscription->advertising_version || !$subscription->mail_version) {
+                $this->finish($claim, ['status' => 'cancelled']);
+
+                return;
+            }
+            $payload = Crypt::decryptString($row->secret);
+            // A delivery queued before this release contains only the old token.
+            $news = str_starts_with($payload, '{') ? json_decode($payload, true, 512, JSON_THROW_ON_ERROR) : ['token' => $payload, 'item' => NewsDigest::items()[0]];
+            $token = $news['token'];
+            $hash = hash('sha256', $token);
+            if (!hash_equals($subscription->unsubscribe_hash ?? '', $hash) && !hash_equals($subscription->test_unsubscribe_hash ?? '', $hash)) {
+                $this->finish($claim, ['status' => 'cancelled']);
+
+                return;
+            }
+            $site = $this->frontend();
+            $url = $site.'/subscription/unsubscribe/#'.$token;
+            $backend = LinkOrigins::trusted(config('app.url'), 'https://blog.sulfurfun.ru')
+                ?? throw new \RuntimeException('Untrusted unsubscribe origin');
+            $ticket = Crypt::encryptString('unsubscribe:'.$token);
+            $oneClick = $backend.'/api/v2/subscription/one-click?ticket='.rawurlencode($ticket);
+            $recipient = Crypt::decryptString($subscription->email);
+            $this->mail(
+                $recipient,
+                'Новость из мира AI: '.$news['item']['title'].' | Fiontech',
+                null,
+                ['site' => $site, 'url' => $url, 'email' => config('fiontech.mail_to'), 'year' => now()->year, 'recipient' => $recipient, 'item' => $news['item']],
+                oneClick: $oneClick
+            );
+            $this->finish($claim, ['status' => 'sent', 'sent_at' => now()]);
+        });
     }
 
     private function frontend(): string

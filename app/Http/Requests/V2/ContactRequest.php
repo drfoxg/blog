@@ -43,7 +43,7 @@ class ContactRequest extends FormRequest
             'message.max' => 'Сообщение слишком длинное.',
             'contact_method.required' => 'Выберите способ связи.',
             'contact_method.in' => 'Выберите допустимый способ связи.',
-            'email.required' => 'Укажите email или снимите отметку подписки.',
+            'email.required' => 'Укажите email для подписки или снимите отметку',
             'contact_consent.required' => 'Необходимо согласие на обработку данных заявки.',
             'contact_consent_version.in' => 'Редакция согласия изменилась. Ознакомьтесь с новым текстом.',
             'mail_data_consent_version.in' => 'Редакция согласия изменилась. Ознакомьтесь с новым текстом или снимите отметку.',

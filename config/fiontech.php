@@ -13,9 +13,9 @@ return [
     'mail_from' => env('FIONTECH_MAIL_FROM', env('MAIL_FROM_ADDRESS')),
     'subscription_legal_basis' => require resource_path('fiontech/subscription-legal-basis.php'),
     'versions' => [
-        'contact' => env('FIONTECH_CONTACT_VERSION', 'contact-r5'),
-        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', 'mail-data-r6'),
-        'advertising' => env('FIONTECH_ADVERTISING_VERSION', 'advertising-r6'),
+        'contact' => env('FIONTECH_CONTACT_VERSION', 'contact-r6'),
+        'mail-data' => env('FIONTECH_MAIL_DATA_VERSION', 'mail-data-r7'),
+        'advertising' => env('FIONTECH_ADVERTISING_VERSION', 'advertising-r7'),
         'analytics' => env('FIONTECH_ANALYTICS_VERSION', 'analytics-r5'),
     ],
 ];
