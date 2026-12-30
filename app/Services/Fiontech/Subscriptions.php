@@ -148,13 +148,13 @@ class Subscriptions
         });
     }
 
-    public function unsubscribe(string $value, bool $byEmail = false, string $source = 'unsubscribe-page'): bool
+    public function unsubscribe(string $value, bool $byEmail = false, ?string $source = null): bool
     {
         return null !== $this->revoke($value, $byEmail, $source);
     }
 
     // null means the link cannot be verified. false means it was already used.
-    public function revoke(string $value, bool $byEmail = false, string $source = 'unsubscribe-page'): ?bool
+    public function revoke(string $value, bool $byEmail = false, ?string $source = null): ?bool
     {
         return DB::transaction(function () use ($value, $byEmail, $source) {
             $query = $byEmail ? DB::table('fiontech_subscriptions')->where('email_hash', self::emailHash($value)) : $this->unsubscribeQuery($value);
@@ -171,7 +171,7 @@ class Subscriptions
                 'confirm_secret' => null, 'expires_at' => null, 'updated_at' => now(),
             ]);
             DB::table('fiontech_deliveries')->where('subscription_id', $record->id)->whereIn('status', ['pending', 'processing'])->update(['status' => 'cancelled', 'secret' => null]);
-            $this->recordEvent($record->id, 'subscription', null, 'revoke', $byEmail ? 'artisan' : $source);
+            $this->recordEvent($record->id, 'subscription', null, 'revoke', $source ?? ($byEmail ? 'artisan' : 'unsubscribe-page'));
 
             return true;
         });

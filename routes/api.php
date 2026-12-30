@@ -40,6 +40,7 @@ Route::prefix('v2')->group(function () {
     Route::post('/subscription/confirm', [PrivacyController::class, 'confirm'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.confirm');
     Route::get('/subscription/unsubscribe', [PrivacyController::class, 'unsubscribePage'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.unsubscribe-page');
     Route::post('/subscription/unsubscribe', [PrivacyController::class, 'unsubscribe'])->middleware('throttle:10,1,fiontech-subscription')->name('fiontech.unsubscribe');
+    Route::post('/subscription/unsubscribe-by-email', [PrivacyController::class, 'unsubscribeByEmail'])->middleware('throttle:fiontech-email-unsubscribe')->name('fiontech.unsubscribe-by-email');
 });
 
 Route::prefix('v1')->group(function () {

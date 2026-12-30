@@ -11,6 +11,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Validator;
 
 class PrivacyController extends Controller
 {
@@ -104,6 +105,21 @@ class PrivacyController extends Controller
 
             return response()->json(['accepted' => null !== $changed, 'changed' => true === $changed], null === $changed ? 422 : 200)->header('Cache-Control', 'no-store');
         } catch (\Throwable) {
+            return response()->json(['accepted' => false], 503);
+        }
+    }
+
+    public function unsubscribeByEmail(Request $request, Subscriptions $subscriptions)
+    {
+        $data = Validator::make($request->json()->all(), ['email' => 'required|string|max:255|email:rfc'])->validate();
+
+        try {
+            $subscriptions->revoke($data['email'], byEmail: true, source: 'public-email-form');
+
+            return response()->json(['accepted' => true]);
+        } catch (\Throwable) {
+            Log::warning('Fiontech email unsubscribe unavailable');
+
             return response()->json(['accepted' => false], 503);
         }
     }
