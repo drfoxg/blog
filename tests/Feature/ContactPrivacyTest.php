@@ -740,6 +740,109 @@ class ContactPrivacyTest extends TestCase
         $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $second])->assertStatus(422);
     }
 
+    public function testPublicEmailUnsubscribeIsNeutralAndPreservesTheOlderTokenFlow(): void
+    {
+        $email = 'synthetic@example.test';
+        $this->postJson('/api/v2/contact-request', $this->payload())->assertAccepted();
+        DB::transaction(fn () => app(Subscriptions::class)->request($email, true));
+        DB::transaction(fn () => app(Subscriptions::class)->request('second@example.test'));
+        $row = DB::table('fiontech_subscriptions')->first();
+        $confirmation = Crypt::decryptString($row->confirm_secret);
+        $subscriptions = app(Subscriptions::class);
+        $version = ConsentDocuments::version('advertising');
+        $oldLink = $subscriptions->confirm($confirmation, $version);
+        self::assertNotNull($oldLink);
+        $delivery = DB::table('fiontech_deliveries')->where('kind', 'test-news')->first();
+        self::assertSame('pending', $delivery->status);
+        $endpoint = '/api/v2/subscription/unsubscribe-by-email';
+
+        config(['fiontech.subscription_enabled' => false]);
+        $this->getJson($endpoint)->assertStatus(405);
+        self::assertSame('active', DB::table('fiontech_subscriptions')->find($row->id)->status);
+        foreach ([' SYNTHETIC@example.test ', $email, 'missing@example.invalid'] as $address) {
+            $response = $this->postJson($endpoint, ['email' => $address])->assertOk()->assertExactJson(['accepted' => true]);
+            self::assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+        }
+        $events = DB::table('fiontech_subscription_events')->where('action', 'revoke');
+        self::assertSame(1, (clone $events)->count());
+        self::assertSame('public-email-form', (clone $events)->value('source'));
+        self::assertSame(2, DB::table('fiontech_subscriptions')->count());
+        self::assertSame('pending', DB::table('fiontech_subscriptions')->where('id', '!=', $row->id)->value('status'));
+        self::assertSame(1, DB::table('fiontech_contacts')->count());
+        self::assertSame(2, DB::table('fiontech_deliveries')->whereNotNull('contact_id')->where('status', 'pending')->count());
+        self::assertSame('cancelled', DB::table('fiontech_deliveries')->find($delivery->id)->status);
+
+        config(['fiontech.subscription_enabled' => true]);
+        self::assertTrue($subscriptions->renew($confirmation, ConsentDocuments::version('mail-data')));
+        self::assertNotNull($subscriptions->confirm($confirmation, $version, $subscriptions->renewalProof($subscriptions->status($confirmation, 'confirm'))));
+        (new DeliverFiontechNotification($delivery->id))->handle();
+        self::assertCount(0, Mail::mailer()->getSymfonyTransport()->messages());
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => $oldLink])->assertOk()->assertJson(['changed' => true]);
+        self::assertSame('unsubscribed', DB::table('fiontech_subscriptions')->find($row->id)->status);
+        self::assertSame(2, $events->count());
+    }
+
+    public function testPublicEmailUnsubscribeCancelsPendingConfirmationAndRenewal(): void
+    {
+        $subscriptions = app(Subscriptions::class);
+        $endpoint = '/api/v2/subscription/unsubscribe-by-email';
+        $email = 'pending@example.test';
+        $delivery = DB::transaction(fn () => $subscriptions->request($email));
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->value('confirm_secret'));
+        $this->postJson($endpoint, ['email' => $email])->assertOk();
+        (new DeliverFiontechNotification($delivery))->handle();
+        self::assertNull($subscriptions->status($token, 'confirm'));
+        self::assertSame('cancelled', DB::table('fiontech_deliveries')->find($delivery)->status);
+        self::assertCount(0, Mail::mailer()->getSymfonyTransport()->messages());
+
+        $email = 'renew@example.test';
+        DB::transaction(fn () => $subscriptions->request($email));
+        $token = Crypt::decryptString(DB::table('fiontech_subscriptions')->where('email_hash', Subscriptions::emailHash($email))->value('confirm_secret'));
+        $version = ConsentDocuments::version('advertising');
+        $oldLink = $subscriptions->confirm($token, $version);
+        self::assertTrue($subscriptions->unsubscribe($oldLink));
+        self::assertTrue($subscriptions->renew($token, ConsentDocuments::version('mail-data')));
+        $proof = $subscriptions->renewalProof($subscriptions->status($token, 'confirm'));
+        self::assertNotNull($proof);
+        $this->postJson($endpoint, ['email' => $email])->assertOk();
+        self::assertNull($subscriptions->confirm($token, $version, $proof));
+        self::assertSame('permission', $subscriptions->confirmationStep($subscriptions->status($token, 'confirm')));
+    }
+
+    public function testPublicEmailUnsubscribeRejectsInvalidInputAndDatabaseFailure(): void
+    {
+        $endpoint = '/api/v2/subscription/unsubscribe-by-email';
+        $this->postJson($endpoint, [])->assertUnprocessable()->assertJsonValidationErrors('email');
+        $this->postJson($endpoint, ['email' => 'not-an-email'])->assertUnprocessable()->assertJsonValidationErrors('email');
+        $this->postJson($endpoint.'?email=test%40example.invalid', [])->assertUnprocessable()->assertJsonValidationErrors('email');
+        Schema::drop('fiontech_subscriptions');
+        $this->postJson($endpoint, ['email' => 'missing@example.invalid'])->assertStatus(503)->assertExactJson(['accepted' => false]);
+    }
+
+    public function testPublicEmailUnsubscribeLimitsNormalizedAddressesAndSourceIpsSeparately(): void
+    {
+        $endpoint = '/api/v2/subscription/unsubscribe-by-email';
+        for ($attempt = 1; $attempt <= 3; ++$attempt) {
+            $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.'.$attempt])
+                ->postJson($endpoint, ['email' => 1 === $attempt ? ' TEST@example.invalid ' : 'test@example.invalid'])
+                ->assertOk()
+            ;
+        }
+        $response = $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.4'])
+            ->postJson($endpoint, ['email' => 'test@example.invalid'])->assertTooManyRequests()
+        ;
+        self::assertStringContainsString('no-store', $response->headers->get('Cache-Control'));
+        for ($attempt = 0; $attempt < 10; ++$attempt) {
+            $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.20'])
+                ->postJson($endpoint, ['email' => "synthetic{$attempt}@example.invalid"])
+                ->assertOk()
+            ;
+        }
+        $this->postJson($endpoint, ['email' => 'different@example.invalid'])->assertTooManyRequests();
+        $this->postJson('/api/v2/subscription/unsubscribe', ['token' => str_repeat('a', 64)])->assertUnprocessable();
+        self::assertSame(0, DB::table('fiontech_subscriptions')->count());
+    }
+
     public function testEarlierUnsubscribeLinkCancelsNewPermissionAndInvalidatesItsProof(): void
     {
         $subscriptions = app(Subscriptions::class);
